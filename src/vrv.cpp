@@ -66,7 +66,8 @@ namespace vrv {
 struct timeval start;
 
 /** For controlling the log level - warning level enabled by default */
-LogLevel logLevel = LOG_WARNING;
+//LogLevel logLevel = LOG_WARNING;
+LogLevel logLevel = LOG_INFO;
 
 /** By default log to stderr or JS console */
 bool loggingToBuffer = false;

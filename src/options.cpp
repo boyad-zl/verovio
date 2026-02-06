@@ -1593,7 +1593,7 @@ Options::Options()
     this->Register(&m_expand, "expand", &m_selectors);
 
     m_expandAlways.SetInfo("Always expand", "Expand for all outputs, using selected, first, or generated expansion");
-    m_expandAlways.Init(false);
+    m_expandAlways.Init(true);
     this->Register(&m_expandAlways, "expandAlways", &m_selectors);
 
     m_expandNever.SetInfo("Never expansion", "Expand for no output, including MIDI and timemap");

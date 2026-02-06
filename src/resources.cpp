@@ -177,6 +177,9 @@ const Glyph *Resources::GetGlyph(char32_t smuflCode) const
     if (m_cachedGlyph && m_cachedGlyph->first == smuflCode) {
         return m_cachedGlyph->second;
     }
+    if (m_loadedFonts.size() == 0) {
+        return &emptyGlyph;
+    }
 
     const GlyphTable &currentTable = this->GetCurrentGlyphTable();
     if (auto glyphIter = currentTable.find(smuflCode); glyphIter != currentTable.end()) {
@@ -197,6 +200,10 @@ const Glyph *Resources::GetGlyph(char32_t smuflCode) const
 
 const Glyph *Resources::GetGlyph(const std::string &smuflName) const
 {
+    // todo boyad test 返回emptyGlyph
+    if (m_loadedFonts.size() == 0) {
+        return &emptyGlyph;
+    }
     if (const char32_t code = this->GetGlyphCode(smuflName); code) {
         return this->GetGlyph(code);
     }
@@ -213,13 +220,15 @@ char32_t Resources::GetGlyphCode(const std::string &smuflName) const
 
 bool Resources::IsSmuflFallbackNeeded(const std::u32string &text) const
 {
-    if (m_loadedFonts.at(m_currentFontName).isFallback()) {
-        return false;
-    }
-    for (char32_t c : text) {
-        if (!GetCurrentGlyphTable().contains(c)) return true;
-    }
     return false;
+    // todo boyad test 返回空
+//    if (m_loadedFonts.at(m_currentFontName).isFallback()) {
+//        return false;
+//    }
+//    for (char32_t c : text) {
+//        if (!GetCurrentGlyphTable().contains(c)) return true;
+//    }
+//    return false;
 }
 
 bool Resources::IsCurrentFontFallback() const
@@ -295,6 +304,8 @@ void Resources::SelectTextFont(data_FONTWEIGHT fontWeight, data_FONTSTYLE fontSt
 
 const Glyph *Resources::GetTextGlyph(char32_t code) const
 {
+    // todo boyad test 返回emptyGlyph
+    return &emptyGlyph;
     const StyleAttributes style = m_textFont.contains(m_currentStyle) ? m_currentStyle : k_defaultStyle;
     if (!m_textFont.contains(style)) return NULL;
 

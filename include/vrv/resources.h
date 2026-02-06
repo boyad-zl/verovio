@@ -196,6 +196,7 @@ private:
     //----------------//
     // Static members //
     //----------------//
+    Glyph emptyGlyph;
 
     /** The default path to the resources directory (e.g., for the svg/ subdirectory with fonts as XML */
     static thread_local std::string s_defaultPath;
