@@ -651,14 +651,14 @@ void Doc::PrepareData()
 
     /************ Reset and initialization ************/
 
-    if (m_dataPreparationDone) {
-        // Reset the scoreDef for the entire doc
-        this->ResetToLoading();
-        ResetDataFunctor resetData;
-        root->Process(resetData);
-    }
-    PrepareDataInitializationFunctor prepareDataInitialization(this);
-    root->Process(prepareDataInitialization);
+     if (m_dataPreparationDone) {
+         // Reset the scoreDef for the entire doc
+         this->ResetToLoading();
+         ResetDataFunctor resetData;
+         root->Process(resetData);
+     }
+     PrepareDataInitializationFunctor prepareDataInitialization(this);
+     root->Process(prepareDataInitialization);
 
     /************ Generate measure indices ************/
 
@@ -1606,11 +1606,11 @@ void Doc::TransposeDoc()
 
 void Doc::ExpandExpansions()
 {
-    LogInfo("ExpandExpansions 0");
+//    LogInfo("ExpandExpansions 0");
     // Passing this argument does not do anything
     if (this->GetOptions()->m_expandNever.GetValue()) return;
 
-    LogInfo("ExpandExpansions 1");
+//    LogInfo("ExpandExpansions 1");
     // Nothing to do in these cases - marked the map as processed
     if (this->IsMensuralMusicOnly() || this->IsTranscription()) {
         m_expansionMap.SetProcessed(true);
@@ -1621,16 +1621,16 @@ void Doc::ExpandExpansions()
     static std::vector<FileFormat> valid = { MIDI, TIMEMAP, EXPANSIONMAP };
     bool expandInputFormat = (std::find(valid.begin(), valid.end(), m_options->GetOutputTo()) != valid.end());
 
-    LogInfo("ExpandExpansions 2 expandInputFormat: %d", expandInputFormat);
+//    LogInfo("ExpandExpansions 2 expandInputFormat: %d", expandInputFormat);
     // Nothing to expand if the input format does not requires it and it is not forced
     if (!expandInputFormat && !this->GetOptions()->m_expandAlways.GetValue()) return;
 
     std::string expansionId = this->GetOptions()->m_expand.GetValue();
-    LogInfo("ExpandExpansions 3: %s", expansionId.c_str());
+//    LogInfo("ExpandExpansions 3: %s", expansionId.c_str());
 
     bool expandSelected = (!expansionId.empty());
 
-    LogInfo("ExpandExpansions 3");
+//    LogInfo("ExpandExpansions 3");
     // We have no --expand xmlid, so generate an expansion or use the first one (generation will be skipped)
     if (!expandSelected) {
         ListOfObjects scores = this->FindAllDescendantsByType(SCORE);
@@ -1660,7 +1660,7 @@ void Doc::ExpandExpansions()
             return;
         }
     }
-    LogInfo("Has expansion found.");
+//    LogInfo("Has expansion found.");
     xsdAnyURI_List existingList; // list of xml:id strings of elements already in the document
     xsdAnyURI_List deletionList; // list of xml:id strings of elements not cloned and to be deleted at the end
     m_expansionMap.Expand(startExpansion, existingList, startExpansion, deletionList, true);

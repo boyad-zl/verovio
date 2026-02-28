@@ -64,33 +64,33 @@ bool Resources::InitFonts()
     m_loadedFonts.clear();
 
     // Font Bravura first. As it is expected to have always all symbols we build the code -> name table from it
-    if (!LoadFont(BRAVURA)) LogError("Bravura font could not be loaded.");
+//    if (!LoadFont(BRAVURA)) LogError("Bravura font could not be loaded.");
     // Leipzig is our initial default font
-    if (!LoadFont(LEIPZIG)) LogError("Leipzig font could not be loaded.");
+//    if (!LoadFont(LEIPZIG)) LogError("Leipzig font could not be loaded.");
 
     m_defaultFontName = LEIPZIG;
-    m_currentFontName = m_defaultFontName;
-    m_fallbackFontName = m_defaultFontName;
+//    m_currentFontName = m_defaultFontName;
+//    m_fallbackFontName = m_defaultFontName;
+//
+//    struct TextFontInfo_type {
+//        const StyleAttributes m_style;
+//        const std::string m_fileName;
+//        bool m_isMandatory;
+//    };
+//
+//    static const TextFontInfo_type textFontInfos[]
+//        = { { k_defaultStyle, "Times", true }, { { FONTWEIGHT_bold, FONTSTYLE_normal }, "Times-bold", false },
+//              { { FONTWEIGHT_bold, FONTSTYLE_italic }, "Times-bold-italic", false },
+//              { { FONTWEIGHT_normal, FONTSTYLE_italic }, "Times-italic", false } };
+//
+//    for (const auto &textFontInfo : textFontInfos) {
+//        if (!InitTextFont(textFontInfo.m_fileName, textFontInfo.m_style) && textFontInfo.m_isMandatory) {
+//            LogError("Text font could not be initialized.");
+//            return false;
+//        }
+//    }
 
-    struct TextFontInfo_type {
-        const StyleAttributes m_style;
-        const std::string m_fileName;
-        bool m_isMandatory;
-    };
-
-    static const TextFontInfo_type textFontInfos[]
-        = { { k_defaultStyle, "Times", true }, { { FONTWEIGHT_bold, FONTSTYLE_normal }, "Times-bold", false },
-              { { FONTWEIGHT_bold, FONTSTYLE_italic }, "Times-bold-italic", false },
-              { { FONTWEIGHT_normal, FONTSTYLE_italic }, "Times-italic", false } };
-
-    for (const auto &textFontInfo : textFontInfos) {
-        if (!InitTextFont(textFontInfo.m_fileName, textFontInfo.m_style) && textFontInfo.m_isMandatory) {
-            LogError("Text font could not be initialized.");
-            return false;
-        }
-    }
-
-    m_currentStyle = k_defaultStyle;
+//    m_currentStyle = k_defaultStyle;
 
     return true;
 }
@@ -287,19 +287,21 @@ std::string Resources::GetCustomFontname(const std::string &filename, const ZipF
 
 void Resources::SelectTextFont(data_FONTWEIGHT fontWeight, data_FONTSTYLE fontStyle) const
 {
-    if (fontWeight == FONTWEIGHT_NONE) {
-        fontWeight = FONTWEIGHT_normal;
-    }
+    // todo boyad test 返回emptyGlyph
+    m_currentStyle = k_defaultStyle;
+//    if (fontWeight == FONTWEIGHT_NONE) {
+//        fontWeight = FONTWEIGHT_normal;
+//    }
+//
+//    if (fontStyle == FONTSTYLE_NONE) {
+//        fontStyle = FONTSTYLE_normal;
+//    }
 
-    if (fontStyle == FONTSTYLE_NONE) {
-        fontStyle = FONTSTYLE_normal;
-    }
-
-    m_currentStyle = { fontWeight, fontStyle };
-    if (!m_textFont.contains(m_currentStyle)) {
-        LogWarning("Text font for style (%d, %d) is not loaded. Use default", fontWeight, fontStyle);
-        m_currentStyle = k_defaultStyle;
-    }
+//    m_currentStyle = { fontWeight, fontStyle };
+//    if (!m_textFont.contains(m_currentStyle)) {
+//        LogWarning("Text font for style (%d, %d) is not loaded. Use default", fontWeight, fontStyle);
+//        m_currentStyle = k_defaultStyle;
+//    }
 }
 
 const Glyph *Resources::GetTextGlyph(char32_t code) const
