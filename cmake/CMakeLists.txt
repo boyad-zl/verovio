@@ -5,6 +5,7 @@ project(Verovio)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(CTest)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -197,9 +198,84 @@ target_include_directories(verovio PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../midifile/include>
 )
 find_library(log-lib log)
+set(VRV_PLATFORM_LIBS "")
+if(log-lib)
+    list(APPEND VRV_PLATFORM_LIBS ${log-lib})
+endif()
 # Setting for the linker to align segments at 16 KB (0x4000)
 #set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=0x4000")
-target_link_libraries(verovio ${log-lib})
+target_link_libraries(verovio ${VRV_PLATFORM_LIBS})
+
+if(BUILD_TESTING)
+    add_executable(jpwabc_parser_tests
+        ../tests/jpwabc_parser_tests.cpp
+        ../src/midi/Binasc.cpp
+        ../src/midi/MidiEvent.cpp
+        ../src/midi/MidiEventList.cpp
+        ../src/midi/MidiFile.cpp
+        ../src/midi/MidiMessage.cpp
+    )
+    target_link_libraries(jpwabc_parser_tests verovio ${VRV_PLATFORM_LIBS})
+    add_test(NAME jpwabc_parser_tests COMMAND jpwabc_parser_tests)
+    set_tests_properties(jpwabc_parser_tests PROPERTIES LABELS "jpwabc_gate")
+
+    add_executable(jpwabc_batch_regression
+        ../tests/jpwabc_batch_regression.cpp
+        ../src/midi/Binasc.cpp
+        ../src/midi/MidiEvent.cpp
+        ../src/midi/MidiEventList.cpp
+        ../src/midi/MidiFile.cpp
+        ../src/midi/MidiMessage.cpp
+    )
+    target_link_libraries(jpwabc_batch_regression verovio ${VRV_PLATFORM_LIBS})
+    add_test(NAME jpwabc_batch_regression
+        COMMAND jpwabc_batch_regression ${CMAKE_CURRENT_SOURCE_DIR}/../jpabc-data)
+    set_tests_properties(jpwabc_batch_regression PROPERTIES LABELS "jpwabc_gate")
+
+    add_executable(jpwabc_mei_snapshot
+        ../tests/jpwabc_mei_snapshot.cpp
+        ../src/midi/Binasc.cpp
+        ../src/midi/MidiEvent.cpp
+        ../src/midi/MidiEventList.cpp
+        ../src/midi/MidiFile.cpp
+        ../src/midi/MidiMessage.cpp
+    )
+    target_link_libraries(jpwabc_mei_snapshot verovio ${VRV_PLATFORM_LIBS})
+    add_test(NAME jpwabc_mei_snapshot
+        COMMAND jpwabc_mei_snapshot ${CMAKE_CURRENT_SOURCE_DIR}/../jpabc-data ${CMAKE_CURRENT_SOURCE_DIR}/../tests/golden/jpwabc)
+    set_tests_properties(jpwabc_mei_snapshot PROPERTIES LABELS "jpwabc_gate")
+    add_test(NAME jpwabc_mei_snapshot_qml_fixtures
+        COMMAND jpwabc_mei_snapshot --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../tests/golden/jpwabc_qml)
+    set_tests_properties(jpwabc_mei_snapshot_qml_fixtures PROPERTIES LABELS "jpwabc_gate")
+    add_test(NAME jpwabc_mei_snapshot_repeat_boundaries_min
+        COMMAND jpwabc_mei_snapshot --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/jpwabc_repeat_boundaries_min ${CMAKE_CURRENT_SOURCE_DIR}/../tests/golden/jpwabc_qml/jpwabc_repeat_boundaries_min)
+    set_tests_properties(jpwabc_mei_snapshot_repeat_boundaries_min PROPERTIES LABELS "jpwabc_gate")
+    add_test(NAME jpwabc_mei_snapshot_duration_dot_min
+        COMMAND jpwabc_mei_snapshot --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/jpwabc_duration_dot_min ${CMAKE_CURRENT_SOURCE_DIR}/../tests/golden/jpwabc_qml/jpwabc_duration_dot_min)
+    set_tests_properties(jpwabc_mei_snapshot_duration_dot_min PROPERTIES LABELS "jpwabc_gate")
+    add_test(NAME jpwabc_mei_snapshot_jpword_output
+        COMMAND jpwabc_mei_snapshot --full-mei --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../jpword_output ${CMAKE_CURRENT_SOURCE_DIR}/../jpword_output)
+    set_tests_properties(jpwabc_mei_snapshot_jpword_output PROPERTIES LABELS "jpwabc_gate")
+
+    add_executable(jpwabc_qml_semantic_check
+        ../tests/jpwabc_qml_semantic_check.cpp
+        ../src/midi/Binasc.cpp
+        ../src/midi/MidiEvent.cpp
+        ../src/midi/MidiEventList.cpp
+        ../src/midi/MidiFile.cpp
+        ../src/midi/MidiMessage.cpp
+    )
+    target_link_libraries(jpwabc_qml_semantic_check verovio ${VRV_PLATFORM_LIBS})
+    add_test(NAME jpwabc_qml_semantic_check
+        COMMAND jpwabc_qml_semantic_check ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../tests/mei_assertions.yaml ${CMAKE_BINARY_DIR}/reports/m007_tie_report.tsv ${CMAKE_BINARY_DIR}/reports/m007_tie_summary.txt)
+    set_tests_properties(jpwabc_qml_semantic_check PROPERTIES LABELS "jpwabc_gate")
+
+    add_custom_target(jpwabc_gate
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -L jpwabc_gate
+        DEPENDS jpwabc_parser_tests jpwabc_batch_regression jpwabc_mei_snapshot jpwabc_qml_semantic_check
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        COMMENT "Run JPWABC default gate tests")
+endif()
 
 #install(TARGETS verovio
 #        # for executables and dll on Win

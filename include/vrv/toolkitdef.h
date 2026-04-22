@@ -19,6 +19,7 @@ enum FileFormat {
     HUMMIDI,
     PAE,
     ABC,
+    JPWABC,
     CMME,
     DARMS,
     VOLPIANO,

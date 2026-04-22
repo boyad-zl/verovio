@@ -1149,8 +1149,8 @@ bool MEIOutput::IsTreeObject(Object *object) const
         // Always attibutes for grpSym and keyAccid in MEI Basic
         if (object->Is({ GRPSYM, KEYACCID })) return false;
 
-        // Always attributes for clef, keySig and meterSig in MEI Basic within a scoreDef
-        if (object->Is({ CLEF, KEYSIG, METERSIG }) && object->GetFirstAncestor(SCOREDEF)) return false;
+        // Always attributes for clef and keySig in MEI Basic within a scoreDef
+        if (object->Is({ CLEF, KEYSIG }) && object->GetFirstAncestor(SCOREDEF)) return false;
     }
 
     return !object->IsAttribute();

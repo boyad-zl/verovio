@@ -53,7 +53,7 @@ void Section::Reset()
 
 bool Section::IsSupportedChild(ClassId classId)
 {
-    static const std::vector<ClassId> supported{ DIV, MEASURE, SCOREDEF };
+    static const std::vector<ClassId> supported{ DIV, MEASURE, SCOREDEF, METERSIG };
 
     if (std::find(supported.begin(), supported.end(), classId) != supported.end()) {
         return true;

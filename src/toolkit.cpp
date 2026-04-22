@@ -26,6 +26,7 @@
 #include "iocmme.h"
 #include "iodarms.h"
 #include "iohumdrum.h"
+#include "iojpwabc.h"
 #include "iomei.h"
 #include "iomusxml.h"
 #include "iopae.h"
@@ -183,6 +184,9 @@ FileFormat Toolkit::IdentifyInputFrom(const std::string &data)
         return UNKNOWN;
     }
     std::string excerpt = data.substr(0, 2000);
+    if (std::regex_search(excerpt, std::regex("JPW-ABC\\s+File\\s+Ver", std::regex_constants::icase))) {
+        return JPWABC;
+    }
     std::string::size_type found = excerpt.find("Group memberships:");
     if (found != std::string::npos) {
         // MuseData may contain '@' as first character, so needs
@@ -309,7 +313,19 @@ bool Toolkit::LoadFile(const std::string &filename)
     std::string content(fileSize, 0);
     in.read(&content[0], fileSize);
 
-    return this->LoadData(content, false);
+    const bool forceJpwabcInput = (m_options->GetInputFrom() == AUTO)
+        && std::regex_search(filename, std::regex("\\.jpwabc$", std::regex_constants::icase));
+    if (forceJpwabcInput) {
+        m_options->SetInputFrom("jpwabc");
+    }
+
+    bool status = this->LoadData(content, false);
+
+    if (forceJpwabcInput) {
+        m_options->SetInputFrom("auto");
+    }
+
+    return status;
 }
 
 bool Toolkit::IsUTF16(const std::string &filename)
@@ -369,8 +385,19 @@ bool Toolkit::LoadUTF16File(const std::string &filename)
 
     // std::wstring_convert<std::codecvt_utf8<char16_t>, char16_t> convert;
     std::string utf8line = vrv::UTF16to8(u16data); // convert.to_bytes(u16data);
+    const bool forceJpwabcInput = (m_options->GetInputFrom() == AUTO)
+        && std::regex_search(filename, std::regex("\\.jpwabc$", std::regex_constants::icase));
+    if (forceJpwabcInput) {
+        m_options->SetInputFrom("jpwabc");
+    }
 
-    return this->LoadData(utf8line, false);
+    bool status = this->LoadData(utf8line, false);
+
+    if (forceJpwabcInput) {
+        m_options->SetInputFrom("auto");
+    }
+
+    return status;
 }
 
 std::string UTF16toUTF8(const std::u16string &input)
@@ -532,7 +559,10 @@ bool Toolkit::LoadData(const std::string &data, bool resetLogBuffer)
     if (inputFrom == AUTO) {
         inputFrom = IdentifyInputFrom(data);
     }
-    if (inputFrom == ABC) {
+    if (inputFrom == JPWABC) {
+        input = new JPWABCInput(&m_doc);
+    }
+    else if (inputFrom == ABC) {
 #ifndef NO_ABC_SUPPORT
         input = new ABCInput(&m_doc);
 #else

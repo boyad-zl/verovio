@@ -921,7 +921,7 @@ Options::Options()
     m_baseOptions.AddOption(&m_allPages);
 
     m_inputFrom.SetInfo("Input from",
-        "Select input format from: \"abc\", \"cmme.xml\", \"darms\", \"esac\", \"humdrum\", \"mei\", \"pae\", "
+        "Select input format from: \"abc\", \"jpwabc\", \"cmme.xml\", \"darms\", \"esac\", \"humdrum\", \"mei\", \"pae\", "
         "\"volpiano\", \"xml\" "
         "(musicxml), \"musicxml-hum\" (musicxml via humdrum) or \"mei-pb-serialized\"");
     m_inputFrom.Init("mei");
@@ -1989,6 +1989,9 @@ bool Options::SetInputFrom(std::string const &inputFrom)
 {
     if (inputFrom == "abc") {
         m_inputFromFormat = ABC;
+    }
+    else if (inputFrom == "jpwabc") {
+        m_inputFromFormat = JPWABC;
     }
     else if (inputFrom == "pae") {
         m_inputFromFormat = PAE;
