@@ -683,6 +683,26 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
 {
     units.clear();
     const std::u32string text = UTF8to32(line);
+    auto isWordsPunctuation = [](char32_t ch) {
+        switch (ch) {
+            case U'，':
+            case U'。':
+            case U'！':
+            case U'？':
+            case U'；':
+            case U'：':
+            case U'、':
+            case U',':
+            case U'.':
+            case U'!':
+            case U'?':
+            case U';':
+            case U':':
+                return true;
+            default:
+                return false;
+        }
+    };
     bool inQuotedBlock = false;
     char32_t quoteEnd = U'"';
     auto appendUnitsFromBracePayload = [&](const std::u32string &payload) {
@@ -732,7 +752,7 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
             units.push_back(UTF32to8(std::u32string(1, ch)));
             continue;
         }
-        if (ch == U'/' || ch == U',' || ch == U'，') {
+        if (ch == U'/') {
             units.push_back("/");
             continue;
         }
@@ -763,6 +783,17 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
                     i = closeIndex;
                     continue;
                 }
+            }
+        }
+        if ((i + 1) < text.size()) {
+            const char32_t next = text.at(i + 1);
+            if (isWordsPunctuation(next)) {
+                std::u32string merged;
+                merged.push_back(ch);
+                merged.push_back(next);
+                units.push_back(UTF32to8(merged));
+                ++i;
+                continue;
             }
         }
         units.push_back(UTF32to8(std::u32string(1, ch)));
@@ -803,7 +834,7 @@ bool ParseBalancedToken(
 
 bool IsVoiceNoteSymbol(const std::string &text)
 {
-    static const std::regex noteRegex(".*[1-7].*");
+    static const std::regex noteRegex(".*([1-7xX]).*");
     return std::regex_match(text, noteRegex);
 }
 
@@ -1079,8 +1110,7 @@ bool ParseVoiceBraceGraceMarker(const std::string &text, std::string &payload)
 
 bool ParseVoiceLineBreakDirective(const std::string &text)
 {
-    static const std::regex lineBreakDirectiveRegex(
-        "^\\$\\(\\s*[Tt]rue(?:\\s*,\\s*[+-]?\\d+(?:\\.\\d+)?\\s*,\\s*[+-]?\\d+(?:\\.\\d+)?)?\\s*\\)$");
+    static const std::regex lineBreakDirectiveRegex("^\\$\\(\\s*(?:[Tt]rue|[Ff]alse)(?:\\s*,\\s*[^)]*)?\\s*\\)$");
     return std::regex_match(text, lineBreakDirectiveRegex);
 }
 
@@ -1130,6 +1160,7 @@ bool ContainsUnsupportedFreeMeterInKeyAndMeters(const std::string &text)
 
 struct VoiceRenderableAtom {
     bool m_isRest = false;
+    bool m_isCrossHeadNote = false;
     int m_scaleDegree = 1;
     int m_octaveShift = 0;
     int m_accidental = 0;
@@ -1141,6 +1172,7 @@ struct VoiceRenderableAtom {
     bool m_tupletEnd = false;
     bool m_parenStart = false;
     bool m_parenEnd = false;
+    std::string m_durationMarkers; // 绑定到当前 atom 的局部时值标记（如 "_.", "__", "--", "/"）
 };
 
 data_PITCHNAME PitchNameFromScaleDegree(int scaleDegree)
@@ -1486,11 +1518,60 @@ std::vector<VoiceRenderableAtom> ParseVoiceRenderableAtoms(const std::string &te
                     }
                     ++i;
                 }
+                else if (marker == '_' || marker == '.' || marker == '-' || marker == '/') {
+                    atom.m_durationMarkers.push_back(marker);
+                    ++i;
+                }
                 else {
                     break;
                 }
             }
             atoms.push_back(atom);
+            continue;
+        }
+        if (ch == 'x' || ch == 'X') {
+            VoiceRenderableAtom atom;
+            atom.m_isRest = false;
+            atom.m_isCrossHeadNote = true;
+            atom.m_chordGroupId = inChordBracket ? currentChordGroupId : 0;
+            atom.m_scaleDegree = 1; // X 音头固定导出为 C4（不参与唱名换算）
+            if (pendingTupletStartGroupSize > 0) {
+                atom.m_tupletStartGroupSize = pendingTupletStartGroupSize;
+                activeTupletGroupSize = pendingTupletStartGroupSize;
+                pendingTupletStartGroupSize = 0;
+            }
+            if (pendingTupletEnd) {
+                atom.m_tupletEnd = true;
+                pendingTupletEnd = false;
+                activeTupletGroupSize = 0;
+            }
+            if (pendingParenStart) {
+                atom.m_parenStart = true;
+                pendingParenStart = false;
+            }
+            while ((i + 1) < text.size()) {
+                const char marker = text.at(i + 1);
+                if (marker == ')') {
+                    if (activeTupletGroupSize > 0) {
+                        atom.m_tupletEnd = true;
+                        activeTupletGroupSize = 0;
+                    }
+                    else {
+                        atom.m_parenEnd = true;
+                    }
+                    ++i;
+                }
+                else if (marker == '_' || marker == '.' || marker == '-' || marker == '/') {
+                    atom.m_durationMarkers.push_back(marker);
+                    ++i;
+                }
+                else {
+                    break;
+                }
+            }
+            atoms.push_back(atom);
+            pendingAccidental = 0;
+            pendingAccidentalExplicit = false;
             continue;
         }
         if (ch == '0' || ch == 'z' || ch == 'Z') {
@@ -1518,6 +1599,74 @@ std::vector<VoiceRenderableAtom> ParseVoiceRenderableAtoms(const std::string &te
         }
     }
     return atoms;
+}
+
+struct VoiceTechniquePlacement {
+    std::vector<std::vector<std::string>> m_beforeNotes;
+    std::vector<std::string> m_trailing;
+};
+
+bool IsVoiceTechniqueToken(const std::string &token)
+{
+    return token == "BoYin" || token == "BoYin-down" || token == "ChanYin" || token == "ZhongYin" || token == "DunYin"
+        || token == "BaoChiYin" || token == "RenYiYanChang";
+}
+
+std::vector<std::string> ExtractVoiceTechniqueTokens(const std::string &text)
+{
+    std::vector<std::string> tokens;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text.at(i) != '{') {
+            continue;
+        }
+        size_t end = i;
+        if (!ParseBalancedToken(text, i, '{', '}', end)) {
+            continue;
+        }
+        const std::string payload = TrimCopy(text.substr(i + 1, end - i - 2));
+        if (IsVoiceTechniqueToken(payload)) {
+            tokens.push_back(payload);
+        }
+        i = end - 1;
+    }
+    return tokens;
+}
+
+VoiceTechniquePlacement BuildVoiceTechniquePlacement(const std::string &text)
+{
+    VoiceTechniquePlacement placement;
+    std::vector<std::string> pending;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char ch = text.at(i);
+        if (ch == '{') {
+            size_t end = i;
+            if (ParseBalancedToken(text, i, '{', '}', end)) {
+                const std::string payload = TrimCopy(text.substr(i + 1, end - i - 2));
+                if (IsVoiceTechniqueToken(payload)) {
+                    pending.push_back(payload);
+                }
+                i = end - 1;
+                continue;
+            }
+        }
+        if (ch >= '1' && ch <= '7') {
+            placement.m_beforeNotes.push_back(pending);
+            pending.clear();
+            while ((i + 1) < text.size()) {
+                const char marker = text.at(i + 1);
+                if (marker == '\'' || marker == ',' || marker == 'g' || marker == 'G' || marker == 'd' || marker == 'D'
+                    || marker == ')' || marker == '_' || marker == '.' || marker == '-' || marker == '/') {
+                    ++i;
+                }
+                else {
+                    break;
+                }
+            }
+            continue;
+        }
+    }
+    placement.m_trailing = pending;
+    return placement;
 }
 
 std::string BuildDiagnosticMessage(
@@ -1613,6 +1762,12 @@ bool JPWABCInput::BuildMinimalDoc()
         }
     }
     int maxMeasure = std::max(1, maxMeasureFromRenderableSymbols);
+    int maxStaff = 1;
+    for (const auto &event : m_parsedDocument.m_voiceEvents) {
+        if ((event.m_kind == VEK::NoteSymbol || event.m_kind == VEK::RestSymbol) && event.m_staff > 0) {
+            maxStaff = std::max(maxStaff, event.m_staff);
+        }
+    }
     double beatUnitQuarter = 1.0;
     std::string pitchKeyName = "C";
     int pitchKeyFifths = 0;
@@ -1635,8 +1790,8 @@ bool JPWABCInput::BuildMinimalDoc()
         }
     }
 
-    std::vector<Layer *> layers;
-    layers.reserve(maxMeasure);
+    std::vector<std::vector<Layer *>> layersByMeasure;
+    layersByMeasure.reserve(maxMeasure);
     std::vector<Measure *> measures;
     measures.reserve(maxMeasure);
     std::vector<data_BARRENDITION> leftBarlines(static_cast<size_t>(maxMeasure) + 1, BARRENDITION_NONE);
@@ -1720,7 +1875,6 @@ bool JPWABCInput::BuildMinimalDoc()
     };
     std::vector<LyricSymbolAnchor> lyricSymbolAnchors;
     lyricSymbolAnchors.reserve(m_parsedDocument.m_voiceEvents.size() * 2);
-    std::unordered_map<int, int> lyricAnchorByEventOrder;
     std::vector<int> firstLyricSymbolIndexByMeasure(static_cast<size_t>(maxMeasure) + 1, -1);
     int meterCountForMetcon = 4;
     int meterUnitForMetcon = 4;
@@ -1738,53 +1892,6 @@ bool JPWABCInput::BuildMinimalDoc()
     }
     const double metconCapacityQuarter
         = static_cast<double>(meterCountForMetcon) * (4.0 / static_cast<double>(meterUnitForMetcon));
-    std::unordered_map<int, double> metconTimingByOrder;
-    for (size_t i = 0; i < m_parsedDocument.m_voiceEvents.size(); ++i) {
-        const auto &ev = m_parsedDocument.m_voiceEvents.at(i);
-        if (ev.m_kind != VEK::TimingControl || ev.m_timeDuration <= 0.0) {
-            continue;
-        }
-        int ownerIdx = -1;
-        for (size_t j = i + 1; j < m_parsedDocument.m_voiceEvents.size(); ++j) {
-            const auto &cand = m_parsedDocument.m_voiceEvents.at(j);
-            if (cand.m_kind == VEK::Barline || cand.m_kind == VEK::RepeatStart || cand.m_kind == VEK::RepeatEnd
-                || cand.m_kind == VEK::RepeatBoth) {
-                break;
-            }
-            if (cand.m_kind == VEK::NoteSymbol || cand.m_kind == VEK::RestSymbol) {
-                ownerIdx = static_cast<int>(j);
-                break;
-            }
-        }
-        if (ownerIdx < 0) {
-            for (size_t j = i; j > 0; --j) {
-                const auto &cand = m_parsedDocument.m_voiceEvents.at(j - 1);
-                if (cand.m_kind == VEK::Barline || cand.m_kind == VEK::RepeatStart || cand.m_kind == VEK::RepeatEnd
-                    || cand.m_kind == VEK::RepeatBoth) {
-                    break;
-                }
-                if (cand.m_kind == VEK::NoteSymbol || cand.m_kind == VEK::RestSymbol) {
-                    ownerIdx = static_cast<int>(j - 1);
-                    break;
-                }
-            }
-        }
-        if (ownerIdx >= 0) {
-            const auto &owner = m_parsedDocument.m_voiceEvents.at(static_cast<size_t>(ownerIdx));
-            metconTimingByOrder[owner.m_order] = ev.m_timeDuration;
-        }
-    }
-    std::unordered_map<int, double> metconQuarterByMeasure;
-    for (const auto &ev : m_parsedDocument.m_resolvedEvents) {
-        if (ev.m_kind == VEK::NoteSymbol || ev.m_kind == VEK::RestSymbol) {
-            double metconQuarter = ev.m_durationBeat;
-            const auto timingIt = metconTimingByOrder.find(ev.m_order);
-            if (timingIt != metconTimingByOrder.end() && timingIt->second > 0.0) {
-                metconQuarter = timingIt->second;
-            }
-            metconQuarterByMeasure[ev.m_measure] += std::max(0.0, metconQuarter);
-        }
-    }
     std::unordered_map<int, std::string> meterDirectiveTextByOrder;
     for (const auto &ev : m_parsedDocument.m_voiceEvents) {
         if (ev.m_kind == VEK::MeterDirective) {
@@ -1823,12 +1930,6 @@ bool JPWABCInput::BuildMinimalDoc()
     for (int measureNo = 1; measureNo <= maxMeasure; ++measureNo) {
         Measure *measure = new Measure(MEASURED, measureNo);
         measure->SetN(std::to_string(measureNo));
-        if (metconCapacityQuarter > 0.0) {
-            const double sumQuarter = metconQuarterByMeasure.contains(measureNo) ? metconQuarterByMeasure[measureNo] : 0.0;
-            if (sumQuarter + 1.0e-6 < metconCapacityQuarter) {
-                measure->SetMetcon(BOOLEAN_false);
-            }
-        }
         const data_BARRENDITION leftBarline = leftBarlines.at(static_cast<size_t>(measureNo));
         const data_BARRENDITION rightBarline = rightBarlines.at(static_cast<size_t>(measureNo));
         if (leftBarline != BARRENDITION_NONE) {
@@ -1837,15 +1938,31 @@ bool JPWABCInput::BuildMinimalDoc()
         if (rightBarline != BARRENDITION_NONE) {
             measure->SetRight(rightBarline);
         }
-        Staff *staff = new Staff(1);
-        Layer *layer = new Layer();
-        layer->SetN(1);
-        staff->AddChild(layer);
-        measure->AddChild(staff);
+        std::vector<Layer *> measureLayers;
+        measureLayers.reserve(maxStaff);
+        for (int staffNo = 1; staffNo <= maxStaff; ++staffNo) {
+            Staff *staff = new Staff(staffNo);
+            Layer *layer = new Layer();
+            layer->SetN(1);
+            staff->AddChild(layer);
+            measure->AddChild(staff);
+            measureLayers.push_back(layer);
+        }
         section->AddChild(measure);
-        layers.push_back(layer);
+        layersByMeasure.push_back(std::move(measureLayers));
         measures.push_back(measure);
     }
+    auto resolveTargetLayer = [&](int measureNo, int staffNo) -> Layer * {
+        if (measureNo <= 0 || measureNo > static_cast<int>(layersByMeasure.size())) {
+            return nullptr;
+        }
+        auto &measureLayers = layersByMeasure.at(static_cast<size_t>(measureNo - 1));
+        const int normalizedStaff = (staffNo > 0) ? staffNo : 1;
+        if (normalizedStaff <= 0 || normalizedStaff > static_cast<int>(measureLayers.size())) {
+            return measureLayers.empty() ? nullptr : measureLayers.front();
+        }
+        return measureLayers.at(static_cast<size_t>(normalizedStaff - 1));
+    };
     auto estimateTempoMmFromTimingControl = [&]() {
         std::vector<double> candidates;
         candidates.reserve(64);
@@ -2266,24 +2383,31 @@ bool JPWABCInput::BuildMinimalDoc()
     auto emitNoteFromAtom = [&](const VoiceRenderableAtom &atom, data_DURATION duration, bool asGrace) -> Note * {
         Note *note = new Note();
         note->SetDur(asGrace ? DURATION_8 : duration);
-        data_PITCHNAME resolvedPname = PitchNameFromScaleDegree(atom.m_scaleDegree);
-        int resolvedOct = 4 + atom.m_octaveShift;
+        data_PITCHNAME resolvedPname = atom.m_isCrossHeadNote ? PITCHNAME_c : PitchNameFromScaleDegree(atom.m_scaleDegree);
+        int resolvedOct = atom.m_isCrossHeadNote ? 4 : (4 + atom.m_octaveShift);
         bool usedConvertedPitch = false;
         int targetAlter = atom.m_accidental;
         int keyAlter = 0;
         #if VRV_HAS_JPW_PITCH_CONVERT
-        JPWFixedPitch convertedPitch;
-        if (ConvertSolmizationToFixedPitch(pitchKeyName, atom.m_scaleDegree, atom.m_accidental, atom.m_octaveShift * 12,
-                JPWSolmizationMode::MovableDoMajor, JPWSpellingPreference::AutoByKey, convertedPitch, nullptr)) {
-            usedConvertedPitch = true;
-            resolvedPname = PitchNameFromChar(convertedPitch.m_pname);
-            resolvedOct = convertedPitch.m_oct;
-            targetAlter = convertedPitch.m_accidAlter;
-            keyAlter = KeyAlterForPname(resolvedPname, pitchKeyFifths);
+        if (!atom.m_isCrossHeadNote) {
+            JPWFixedPitch convertedPitch;
+            if (ConvertSolmizationToFixedPitch(pitchKeyName, atom.m_scaleDegree, atom.m_accidental, atom.m_octaveShift * 12,
+                    JPWSolmizationMode::MovableDoMajor, JPWSpellingPreference::AutoByKey, convertedPitch, nullptr)) {
+                usedConvertedPitch = true;
+                resolvedPname = PitchNameFromChar(convertedPitch.m_pname);
+                resolvedOct = convertedPitch.m_oct;
+                targetAlter = convertedPitch.m_accidAlter;
+                keyAlter = KeyAlterForPname(resolvedPname, pitchKeyFifths);
+            }
         }
         #endif
         note->SetPname(resolvedPname);
         note->SetOct(resolvedOct);
+        if (atom.m_isCrossHeadNote) {
+            data_HEADSHAPE headShape;
+            headShape.SetHeadShapeList(HEADSHAPE_list_x);
+            note->SetHeadShape(headShape);
+        }
 
         int writtenAlter = 0;
         bool shouldWriteAccid = false;
@@ -2347,6 +2471,38 @@ bool JPWABCInput::BuildMinimalDoc()
         return { firstGrace, lastGrace };
     };
     std::unordered_map<int, double> explicitTimingByOrder;
+    std::vector<std::string> pendingVoiceTechniqueTokens;
+    auto applyTechniqueTokenToNote = [&](const std::string &token, Note *anchor, Measure *ownerMeasure) {
+        if (!anchor || !ownerMeasure) {
+            return;
+        }
+        if (token == "BoYin" || token == "BoYin-down") {
+            Mordent *mordent = new Mordent();
+            mordent->SetStartid("#" + anchor->GetID());
+            mordent->SetForm((token == "BoYin") ? mordentLog_FORM_upper : mordentLog_FORM_lower);
+            ownerMeasure->AddChild(mordent);
+            return;
+        }
+        if (token == "ChanYin") {
+            Trill *trill = new Trill();
+            trill->SetStartid("#" + anchor->GetID());
+            ownerMeasure->AddChild(trill);
+            return;
+        }
+        if (token == "ZhongYin" || token == "DunYin" || token == "BaoChiYin" || token == "RenYiYanChang") {
+            Artic *artic = new Artic();
+            if (token == "ZhongYin") {
+                artic->SetArtic({ ARTICULATION_acc });
+            }
+            else if (token == "DunYin") {
+                artic->SetArtic({ ARTICULATION_stacciss });
+            }
+            else {
+                artic->SetArtic({ ARTICULATION_ten });
+            }
+            anchor->AddChild(artic);
+        }
+    };
     for (size_t i = 0; i < m_parsedDocument.m_voiceEvents.size(); ++i) {
         const auto &ev = m_parsedDocument.m_voiceEvents.at(i);
         if (ev.m_kind != VEK::TimingControl || ev.m_timeDuration <= 0.0) {
@@ -2423,8 +2579,14 @@ bool JPWABCInput::BuildMinimalDoc()
             }
             continue;
         }
-        if (event.m_kind == VEK::Control && event.m_text.rfind("{(,", 0) == 0) {
-            openParenContext(false);
+        if (event.m_kind == VEK::Control) {
+            if (event.m_text.rfind("{(,", 0) == 0) {
+                openParenContext(false);
+                continue;
+            }
+            const std::vector<std::string> controlTokens = ExtractVoiceTechniqueTokens(event.m_text);
+            pendingVoiceTechniqueTokens.insert(
+                pendingVoiceTechniqueTokens.end(), controlTokens.begin(), controlTokens.end());
             continue;
         }
         if (event.m_kind == VEK::OtherSymbol) {
@@ -2438,10 +2600,13 @@ bool JPWABCInput::BuildMinimalDoc()
             }
             continue;
         }
-        if (event.m_measure <= 0 || event.m_measure > static_cast<int>(layers.size())) {
+        if (event.m_measure <= 0 || event.m_measure > static_cast<int>(layersByMeasure.size())) {
             continue;
         }
-        Layer *targetLayer = layers.at(static_cast<size_t>(event.m_measure - 1));
+        Layer *targetLayer = resolveTargetLayer(event.m_measure, event.m_staff);
+        if (!targetLayer) {
+            continue;
+        }
         if (beamLayer != targetLayer) {
             flushPendingQuarterRests();
             flushPendingBeam();
@@ -2474,6 +2639,8 @@ bool JPWABCInput::BuildMinimalDoc()
         if (leadingIndex > 0) {
             symbolText = symbolText.substr(leadingIndex);
         }
+        const VoiceTechniquePlacement inlineTechniquePlacement = BuildVoiceTechniquePlacement(symbolText);
+        size_t noteTechniqueCursor = 0;
         std::vector<VoiceRenderableAtom> atoms = ParseVoiceRenderableAtoms(symbolText);
         if (atoms.empty() && event.m_kind == VEK::RestSymbol) {
             VoiceRenderableAtom atom;
@@ -2483,12 +2650,17 @@ bool JPWABCInput::BuildMinimalDoc()
         if (atoms.empty()) {
             continue;
         }
+        const bool hasLocalDurationMarkers = std::any_of(atoms.begin(), atoms.end(),
+            [](const VoiceRenderableAtom &atom) { return !atom.m_durationMarkers.empty(); });
 
         data_DURATION duration = DURATION_4;
         int symbolDots = 0;
         double symbolQuarter = 1.0;
         const std::string strippedToken = RemoveBalancedControlBlocks(symbolText);
-        if (!ParseVoiceExplicitDurationFromMarkersStripped(strippedToken, duration, symbolDots, symbolQuarter)) {
+        const bool allowTokenExplicitDuration = !(hasLocalDurationMarkers && atoms.size() > 1);
+        const bool hasTokenExplicitDuration = allowTokenExplicitDuration
+            && ParseVoiceExplicitDurationFromMarkersStripped(strippedToken, duration, symbolDots, symbolQuarter);
+        if (!hasTokenExplicitDuration) {
             const int dotCountToken = static_cast<int>(std::count(strippedToken.begin(), strippedToken.end(), '.'));
             const double symbolQuarterHint = ParseVoiceSymbolBeatUnitStripped(strippedToken);
             double effectiveQuarterHint = symbolQuarterHint;
@@ -2513,6 +2685,35 @@ bool JPWABCInput::BuildMinimalDoc()
             symbolQuarter = q.m_quarter;
         }
 
+        auto resolveAtomDuration = [&](const VoiceRenderableAtom &atom, data_DURATION &atomDuration, int &atomDots,
+                                   double &atomQuarter) {
+            atomDuration = duration;
+            atomDots = symbolDots;
+            atomQuarter = symbolQuarter;
+            if (atom.m_durationMarkers.empty()) {
+                return;
+            }
+            data_DURATION localDuration = DURATION_4;
+            int localDots = 0;
+            double localQuarter = 1.0;
+            if (ParseVoiceExplicitDurationFromMarkersStripped(
+                    atom.m_durationMarkers, localDuration, localDots, localQuarter)) {
+                atomDuration = localDuration;
+                atomDots = localDots;
+                atomQuarter = localQuarter;
+                return;
+            }
+            const int dotCountLocal
+                = std::clamp(static_cast<int>(std::count(atom.m_durationMarkers.begin(), atom.m_durationMarkers.end(), '.')),
+                    0, 2);
+            const double quarterHint = ParseVoiceSymbolBeatUnitStripped(atom.m_durationMarkers);
+            const QuantizedDuration q
+                = QuantizeQuarterDurationPolicy(std::max(1.0 / 64.0, quarterHint), dotCountLocal);
+            atomDuration = q.m_dur;
+            atomDots = q.m_dots;
+            atomQuarter = q.m_quarter;
+        };
+
         bool tupletOpenedFromEvent = false;
         if (pendingTupletGroupSizeFromEvent > 1) {
             openTupletContext(targetLayer, pendingTupletGroupSizeFromEvent);
@@ -2524,6 +2725,10 @@ bool JPWABCInput::BuildMinimalDoc()
         Note *chordAnchorNote = nullptr;
         for (size_t atomIndex = 0; atomIndex < atoms.size(); ++atomIndex) {
             const auto &atom = atoms.at(atomIndex);
+            data_DURATION atomDuration = duration;
+            int atomDots = symbolDots;
+            double atomQuarter = symbolQuarter;
+            resolveAtomDuration(atom, atomDuration, atomDots, atomQuarter);
             const bool inChord = (atom.m_chordGroupId > 0);
             const bool chordStart = inChord && (atom.m_chordGroupId != activeChordGroupId);
             const bool chordEnd = inChord
@@ -2540,7 +2745,7 @@ bool JPWABCInput::BuildMinimalDoc()
                 chordAnchorNote = nullptr;
                 flushPendingBeam();
                 const bool canMergeQuarterRests
-                    = (duration == DURATION_4 && symbolDots == 0 && std::fabs(symbolQuarter - 1.0) <= 1e-6);
+                    = (atomDuration == DURATION_4 && atomDots == 0 && std::fabs(atomQuarter - 1.0) <= 1e-6);
                 if (canMergeQuarterRests) {
                     if (pendingQuarterRestLayer && (pendingQuarterRestLayer != targetLayer
                             || pendingQuarterRestMeasure != event.m_measure)) {
@@ -2551,19 +2756,28 @@ bool JPWABCInput::BuildMinimalDoc()
                         pendingQuarterRestMeasure = event.m_measure;
                         pendingQuarterRestSum = 0.0;
                     }
-                    pendingQuarterRestSum += symbolQuarter;
+                    if (firstLyricSymbolIndexByMeasure.at(static_cast<size_t>(event.m_measure)) < 0) {
+                        firstLyricSymbolIndexByMeasure.at(static_cast<size_t>(event.m_measure))
+                            = static_cast<int>(lyricSymbolAnchors.size());
+                    }
+                    LyricSymbolAnchor restAnchor;
+                    restAnchor.m_measure = event.m_measure;
+                    restAnchor.m_isRest = true;
+                    restAnchor.m_tstamp = quarterOffsetToTstamp(measureProgressQuarterByNo[event.m_measure]);
+                    lyricSymbolAnchors.push_back(restAnchor);
+                    pendingQuarterRestSum += atomQuarter;
                     if (pendingQuarterRestSum >= 4.0 - 1e-6) {
                         flushPendingQuarterRests();
                     }
-                    advanceBeatProgress(symbolQuarter);
-                    measureProgressQuarterByNo[event.m_measure] += symbolQuarter;
+                    advanceBeatProgress(atomQuarter);
+                    measureProgressQuarterByNo[event.m_measure] += atomQuarter;
                     continue;
                 }
                 flushPendingQuarterRests();
                 Rest *rest = new Rest();
-                rest->SetDur(duration);
-                if (symbolDots > 0) rest->SetDots(symbolDots);
-                rest->SetDurPpq(quarterToPpq(symbolQuarter * getTupletScaleForLayer(targetLayer)));
+                rest->SetDur(atomDuration);
+                if (atomDots > 0) rest->SetDots(atomDots);
+                rest->SetDurPpq(quarterToPpq(atomQuarter * getTupletScaleForLayer(targetLayer)));
                 Tuplet *currentTuplet = getCurrentTupletForLayer(targetLayer);
                 if (currentTuplet) {
                     currentTuplet->AddChild(rest);
@@ -2581,9 +2795,8 @@ bool JPWABCInput::BuildMinimalDoc()
                 restAnchor.m_rest = rest;
                 restAnchor.m_tstamp = quarterOffsetToTstamp(measureProgressQuarterByNo[event.m_measure]);
                 lyricSymbolAnchors.push_back(restAnchor);
-                lyricAnchorByEventOrder.emplace(event.m_order, static_cast<int>(lyricSymbolAnchors.size()) - 1);
-                advanceBeatProgress(symbolQuarter);
-                measureProgressQuarterByNo[event.m_measure] += symbolQuarter;
+                advanceBeatProgress(atomQuarter);
+                measureProgressQuarterByNo[event.m_measure] += atomQuarter;
                 continue;
             }
 
@@ -2598,19 +2811,19 @@ bool JPWABCInput::BuildMinimalDoc()
                 pendingGracePrefixAtoms.clear();
             }
 
-            Note *note = emitNoteFromAtom(atom, duration, false);
-            if (symbolDots > 0) note->SetDots(symbolDots);
-            note->SetDurPpq(quarterToPpq(symbolQuarter * getTupletScaleForLayer(targetLayer)));
+            Note *note = emitNoteFromAtom(atom, atomDuration, false);
+            if (atomDots > 0) note->SetDots(atomDots);
+            note->SetDurPpq(quarterToPpq(atomQuarter * getTupletScaleForLayer(targetLayer)));
             if (inChord) {
                 if (chordStart) {
                     flushPendingBeam();
                     activeChordGroupId = atom.m_chordGroupId;
                     activeChord = new Chord();
-                    activeChord->SetDur(duration);
-                    if (symbolDots > 0) {
-                        activeChord->SetDots(symbolDots);
+                    activeChord->SetDur(atomDuration);
+                    if (atomDots > 0) {
+                        activeChord->SetDots(atomDots);
                     }
-                    activeChord->SetDurPpq(quarterToPpq(symbolQuarter * getTupletScaleForLayer(targetLayer)));
+                    activeChord->SetDurPpq(quarterToPpq(atomQuarter * getTupletScaleForLayer(targetLayer)));
                     Tuplet *currentTuplet = getCurrentTupletForLayer(targetLayer);
                     if (currentTuplet) {
                         currentTuplet->AddChild(activeChord);
@@ -2630,6 +2843,21 @@ bool JPWABCInput::BuildMinimalDoc()
                 chordAnchorNote = nullptr;
             }
             Note *mainNoteRef = (inChord && chordAnchorNote) ? chordAnchorNote : note;
+            std::vector<std::string> noteTechniqueTokens;
+            if (!pendingVoiceTechniqueTokens.empty()) {
+                noteTechniqueTokens.insert(
+                    noteTechniqueTokens.end(), pendingVoiceTechniqueTokens.begin(), pendingVoiceTechniqueTokens.end());
+                pendingVoiceTechniqueTokens.clear();
+            }
+            if (noteTechniqueCursor < inlineTechniquePlacement.m_beforeNotes.size()) {
+                const auto &inlineTokens = inlineTechniquePlacement.m_beforeNotes.at(noteTechniqueCursor);
+                noteTechniqueTokens.insert(noteTechniqueTokens.end(), inlineTokens.begin(), inlineTokens.end());
+            }
+            ++noteTechniqueCursor;
+            Measure *ownerMeasure = measures.at(static_cast<size_t>(event.m_measure - 1));
+            for (const std::string &token : noteTechniqueTokens) {
+                applyTechniqueTokenToNote(token, mainNoteRef, ownerMeasure);
+            }
             for (auto &context : pendingParenStack) {
                 if (context.m_decorative) {
                     continue;
@@ -2648,10 +2876,11 @@ bool JPWABCInput::BuildMinimalDoc()
                 closeParenContext();
             }
             const bool inActiveTuplet = (getCurrentTupletForLayer(targetLayer) != nullptr);
-            const bool beamCandidate = (duration == DURATION_8 || duration == DURATION_16 || duration == DURATION_32);
+                const bool beamCandidate
+                    = (atomDuration == DURATION_8 || atomDuration == DURATION_16 || atomDuration == DURATION_32);
             if (!inChord && beamCandidate && !inActiveTuplet) {
                 const double offset = beatOffsetQuarter();
-                if (!pendingBeamNotes.empty() && ((offset + symbolQuarter) - beatUnitQuarter) > 1e-6) {
+                    if (!pendingBeamNotes.empty() && ((offset + atomQuarter) - beatUnitQuarter) > 1e-6) {
                     flushPendingBeam();
                 }
                 pendingBeamNotes.push_back(note);
@@ -2677,7 +2906,6 @@ bool JPWABCInput::BuildMinimalDoc()
                 noteAnchor.m_note = mainNoteRef;
                 noteAnchor.m_tstamp = quarterOffsetToTstamp(measureProgressQuarterByNo[event.m_measure]);
                 lyricSymbolAnchors.push_back(noteAnchor);
-                lyricAnchorByEventOrder.emplace(event.m_order, static_cast<int>(lyricSymbolAnchors.size()) - 1);
             }
 
             if (prefixLastGrace) {
@@ -2703,8 +2931,8 @@ bool JPWABCInput::BuildMinimalDoc()
                 pendingGraceSuffixAtoms.clear();
             }
             if (!inChord || chordEnd) {
-                advanceBeatProgress(symbolQuarter);
-                measureProgressQuarterByNo[event.m_measure] += symbolQuarter;
+                advanceBeatProgress(atomQuarter);
+                measureProgressQuarterByNo[event.m_measure] += atomQuarter;
                 if (beatOffsetQuarter() <= 1e-6) {
                     flushPendingBeam();
                 }
@@ -2718,12 +2946,34 @@ bool JPWABCInput::BuildMinimalDoc()
                 closeTupletContext(targetLayer);
             }
         }
+        if (!inlineTechniquePlacement.m_trailing.empty()) {
+            pendingVoiceTechniqueTokens.insert(pendingVoiceTechniqueTokens.end(),
+                inlineTechniquePlacement.m_trailing.begin(), inlineTechniquePlacement.m_trailing.end());
+        }
         if (tupletOpenedFromEvent && symbolText.find(')') != std::string::npos) {
             closeTupletContext(targetLayer);
         }
     }
     flushPendingQuarterRests();
     flushPendingBeam();
+    auto metconCapacityForMeasure = [&](int measureNo) -> double {
+        const auto meterIt = meterDirectiveByMeasure.find(measureNo);
+        if (meterIt != meterDirectiveByMeasure.end() && meterIt->second.first > 0 && meterIt->second.second > 0) {
+            return static_cast<double>(meterIt->second.first) * (4.0 / static_cast<double>(meterIt->second.second));
+        }
+        return metconCapacityQuarter;
+    };
+    for (int measureNo = 1; measureNo <= maxMeasure; ++measureNo) {
+        const double capacity = metconCapacityForMeasure(measureNo);
+        if (!(capacity > 0.0)) {
+            continue;
+        }
+        const double sumQuarter
+            = measureProgressQuarterByNo.contains(measureNo) ? measureProgressQuarterByNo.at(measureNo) : 0.0;
+        if (sumQuarter + 1.0e-6 < capacity) {
+            measures.at(static_cast<size_t>(measureNo - 1))->SetMetcon(BOOLEAN_false);
+        }
+    }
     if (!endingLabels.empty()) {
         std::sort(endingLabels.begin(), endingLabels.end(),
             [](const EndingLabelPoint &lhs, const EndingLabelPoint &rhs) {
@@ -3000,53 +3250,57 @@ bool JPWABCInput::BuildMinimalDoc()
     }
 
     // 空小节兜底：填充全音符休止，避免导出后出现空层。
-    for (Layer *layer : layers) {
-        if (!layer->GetFirst()) {
-            Rest *rest = new Rest();
-            rest->SetDur(DURATION_1);
-            layer->AddChild(rest);
+    for (auto &measureLayers : layersByMeasure) {
+        for (Layer *layer : measureLayers) {
+            if (!layer->GetFirst()) {
+                Rest *rest = new Rest();
+                rest->SetDur(DURATION_1);
+                layer->AddChild(rest);
+            }
         }
     }
 
     StaffGrp *staffGrp = new StaffGrp();
-    StaffDef *staffDef = new StaffDef();
-    staffDef->SetN(1);
-    staffDef->SetPpq(kJpwabcPpq);
-    staffDef->SetLines(5);
     const auto keyMeterIter = m_parsedDocument.m_titles.find("KeyAndMeters");
-    if (keyMeterIter != m_parsedDocument.m_titles.end()) {
-        int keyFifths = 0;
-        int meterCount = 0;
-        int meterUnit = 0;
-        if (ParseKeyAndMetersTitle(keyMeterIter->second.m_text, keyFifths, meterCount, meterUnit)) {
-            KeySig *keySig = new KeySig();
-            keySig->IsAttribute(false);
-            if (keyFifths > 0) {
-                keySig->SetSig({ keyFifths, ACCIDENTAL_WRITTEN_s });
-            }
-            else if (keyFifths < 0) {
-                keySig->SetSig({ -keyFifths, ACCIDENTAL_WRITTEN_f });
-            }
-            else {
-                keySig->SetSig({ 0, ACCIDENTAL_WRITTEN_n });
-            }
-            staffDef->AddChild(keySig);
+    for (int staffNo = 1; staffNo <= maxStaff; ++staffNo) {
+        StaffDef *staffDef = new StaffDef();
+        staffDef->SetN(staffNo);
+        staffDef->SetPpq(kJpwabcPpq);
+        staffDef->SetLines(5);
+        if (keyMeterIter != m_parsedDocument.m_titles.end()) {
+            int keyFifths = 0;
+            int meterCount = 0;
+            int meterUnit = 0;
+            if (ParseKeyAndMetersTitle(keyMeterIter->second.m_text, keyFifths, meterCount, meterUnit)) {
+                KeySig *keySig = new KeySig();
+                keySig->IsAttribute(false);
+                if (keyFifths > 0) {
+                    keySig->SetSig({ keyFifths, ACCIDENTAL_WRITTEN_s });
+                }
+                else if (keyFifths < 0) {
+                    keySig->SetSig({ -keyFifths, ACCIDENTAL_WRITTEN_f });
+                }
+                else {
+                    keySig->SetSig({ 0, ACCIDENTAL_WRITTEN_n });
+                }
+                staffDef->AddChild(keySig);
 
-            if (meterCount > 0 && meterUnit > 0) {
-                MeterSig *meterSig = new MeterSig();
-                meterSig->IsAttribute(false);
-                meterSig->SetCount({ { meterCount }, MeterCountSign::None });
-                meterSig->SetUnit(meterUnit);
-                staffDef->AddChild(meterSig);
+                if (meterCount > 0 && meterUnit > 0) {
+                    MeterSig *meterSig = new MeterSig();
+                    meterSig->IsAttribute(false);
+                    meterSig->SetCount({ { meterCount }, MeterCountSign::None });
+                    meterSig->SetUnit(meterUnit);
+                    staffDef->AddChild(meterSig);
+                }
             }
         }
+        Clef *clef = new Clef();
+        clef->IsAttribute(false);
+        clef->SetLine(2);
+        clef->SetShape(CLEFSHAPE_G);
+        staffDef->AddChild(clef);
+        staffGrp->AddChild(staffDef);
     }
-    Clef *clef = new Clef();
-    clef->IsAttribute(false);
-    clef->SetLine(2);
-    clef->SetShape(CLEFSHAPE_G);
-    staffDef->AddChild(clef);
-    staffGrp->AddChild(staffDef);
     m_doc->GetFirstScoreDef()->AddChild(staffGrp);
     PgHead *pgHead = new PgHead();
     pgHead->SetFunc(PGFUNC_first);
@@ -3167,6 +3421,13 @@ bool JPWABCInput::BuildMinimalDoc()
                  << (font.m_underline ? "1" : "0");
         appendProjectDescLine("jpwabc-font", fontText.str());
     }
+    bool verboseWordsMapLog = false;
+    if (const char *env = std::getenv("JPWABC_WORDS_MAP_LOG")) {
+        std::string normalized(env);
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+            [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        verboseWordsMapLog = normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+    }
     for (const auto &wordsBlock : m_parsedDocument.m_wordsBlocks) {
         std::ostringstream wordsText;
         wordsText << "W" << wordsBlock.m_verseIndex;
@@ -3197,23 +3458,51 @@ bool JPWABCInput::BuildMinimalDoc()
         }
         const int verseNumber = (wordsBlock.m_verseIndex > 0) ? wordsBlock.m_verseIndex : 1;
         int cursor = startIndex;
+        if (verboseWordsMapLog) {
+            LogInfo("JPWABC words map start: verse=%d anchor=%d,%d startIndex=%d", verseNumber, wordsBlock.m_startMeasure,
+                wordsBlock.m_startNote, startIndex);
+        }
         for (const auto &units : wordsBlock.m_lyricUnits) {
             for (const auto &unit : units) {
+                if (IsWordsSkipSymbol(unit)) {
+                    if (cursor >= static_cast<int>(lyricSymbolAnchors.size())) {
+                        break;
+                    }
+                    if (verboseWordsMapLog) {
+                        LogInfo("JPWABC words map skip: verse=%d unit=/ cursor=%d->%d", verseNumber, cursor, cursor + 1);
+                    }
+                    ++cursor;
+                    continue;
+                }
                 while (cursor < static_cast<int>(lyricSymbolAnchors.size())
-                    && lyricSymbolAnchors.at(static_cast<size_t>(cursor)).m_note == nullptr
-                    && lyricSymbolAnchors.at(static_cast<size_t>(cursor)).m_rest == nullptr) {
+                    && lyricSymbolAnchors.at(static_cast<size_t>(cursor)).m_note == nullptr) {
                     ++cursor;
                 }
                 if (cursor >= static_cast<int>(lyricSymbolAnchors.size())) {
                     break;
                 }
-                if (IsWordsSkipSymbol(unit)) {
-                    ++cursor;
-                    continue;
-                }
                 Note *targetNote = lyricSymbolAnchors.at(static_cast<size_t>(cursor)).m_note;
-                Rest *targetRest = lyricSymbolAnchors.at(static_cast<size_t>(cursor)).m_rest;
-                if (targetNote || targetRest) {
+                if (targetNote) {
+                    bool verseAlreadyExists = false;
+                    for (Object *child : targetNote->GetChildren()) {
+                        if (!child || !child->Is(VERSE)) {
+                            continue;
+                        }
+                        Verse *existingVerse = vrv_cast<Verse *>(child);
+                        if (existingVerse && existingVerse->HasN() && existingVerse->GetN() == verseNumber) {
+                            verseAlreadyExists = true;
+                            break;
+                        }
+                    }
+                    if (verseAlreadyExists) {
+                        if (verboseWordsMapLog) {
+                            const auto &anchor = lyricSymbolAnchors.at(static_cast<size_t>(cursor));
+                            LogInfo("JPWABC words map dup: verse=%d unit=%s cursor=%d measure=%d tstamp=%.3f", verseNumber,
+                                unit.c_str(), cursor, anchor.m_measure, anchor.m_tstamp);
+                        }
+                        ++cursor;
+                        continue;
+                    }
                     Verse *verse = new Verse();
                     verse->SetN(verseNumber);
                     Syl *syl = new Syl();
@@ -3221,11 +3510,11 @@ bool JPWABCInput::BuildMinimalDoc()
                     text->SetText(UTF8to32(unit));
                     syl->AddChild(text);
                     verse->AddChild(syl);
-                    if (targetNote) {
-                        targetNote->AddChild(verse);
-                    }
-                    else {
-                        targetRest->AddChild(verse);
+                    targetNote->AddChild(verse);
+                    if (verboseWordsMapLog) {
+                        const auto &anchor = lyricSymbolAnchors.at(static_cast<size_t>(cursor));
+                        LogInfo("JPWABC words map put: verse=%d unit=%s cursor=%d measure=%d tstamp=%.3f", verseNumber,
+                            unit.c_str(), cursor, anchor.m_measure, anchor.m_tstamp);
                     }
                 }
                 ++cursor;
@@ -3233,44 +3522,40 @@ bool JPWABCInput::BuildMinimalDoc()
         }
     }
     std::vector<std::vector<int>> symbolIndicesByMeasure(static_cast<size_t>(maxMeasure + 1));
+    std::vector<std::vector<int>> lyricAnchorIndicesByMeasure(static_cast<size_t>(maxMeasure + 1));
     std::unordered_map<int, int> lyricAnchorByElementIndex;
     std::unordered_map<int, double> tstampByElementIndex;
     for (const auto &indexed : m_parsedDocument.m_indexedElements) {
         if (!indexed.m_attachable || indexed.m_elementIndex <= 0) {
             continue;
         }
-        const auto anchorIt = lyricAnchorByEventOrder.find(indexed.m_order);
-        if (anchorIt == lyricAnchorByEventOrder.end()) {
-            continue;
-        }
-        const int anchorIndex = anchorIt->second;
-        if (anchorIndex < 0 || anchorIndex >= static_cast<int>(lyricSymbolAnchors.size())) {
-            continue;
-        }
-        lyricAnchorByElementIndex[indexed.m_elementIndex] = anchorIndex;
-        tstampByElementIndex[indexed.m_elementIndex]
-            = std::max(1.0, lyricSymbolAnchors.at(static_cast<size_t>(anchorIndex)).m_tstamp);
         const int measureNo = indexed.m_measure;
         if (measureNo > 0 && measureNo <= maxMeasure) {
             symbolIndicesByMeasure.at(static_cast<size_t>(measureNo)).push_back(indexed.m_elementIndex);
         }
     }
-    for (size_t i = 1; i < symbolIndicesByMeasure.size(); ++i) {
-        auto &bucket = symbolIndicesByMeasure.at(i);
-        std::sort(bucket.begin(), bucket.end());
-        bucket.erase(std::unique(bucket.begin(), bucket.end()), bucket.end());
+    for (size_t i = 0; i < lyricSymbolAnchors.size(); ++i) {
+        const auto &anchor = lyricSymbolAnchors.at(i);
+        if (anchor.m_measure <= 0 || anchor.m_measure > maxMeasure) {
+            continue;
+        }
+        if (!anchor.m_note && !anchor.m_rest) {
+            continue;
+        }
+        lyricAnchorIndicesByMeasure.at(static_cast<size_t>(anchor.m_measure)).push_back(static_cast<int>(i));
     }
-    if (lyricAnchorByElementIndex.empty()) {
-        for (size_t i = 0; i < lyricSymbolAnchors.size(); ++i) {
-            const int measureNo = lyricSymbolAnchors.at(i).m_measure;
-            if (measureNo <= 0 || measureNo > maxMeasure) {
-                continue;
-            }
-            if (!lyricSymbolAnchors.at(i).m_note && !lyricSymbolAnchors.at(i).m_rest) {
-                continue;
-            }
-            symbolIndicesByMeasure.at(static_cast<size_t>(measureNo)).push_back(static_cast<int>(i) + 1);
-            lyricAnchorByElementIndex[static_cast<int>(i) + 1] = static_cast<int>(i);
+    for (size_t i = 1; i < symbolIndicesByMeasure.size(); ++i) {
+        auto &symbolBucket = symbolIndicesByMeasure.at(i);
+        auto &anchorBucket = lyricAnchorIndicesByMeasure.at(i);
+        std::sort(symbolBucket.begin(), symbolBucket.end());
+        symbolBucket.erase(std::unique(symbolBucket.begin(), symbolBucket.end()), symbolBucket.end());
+        const size_t pairCount = std::min(symbolBucket.size(), anchorBucket.size());
+        for (size_t j = 0; j < pairCount; ++j) {
+            const int elementIndex = symbolBucket.at(j);
+            const int anchorIndex = anchorBucket.at(j);
+            lyricAnchorByElementIndex[elementIndex] = anchorIndex;
+            tstampByElementIndex[elementIndex]
+                = std::max(1.0, lyricSymbolAnchors.at(static_cast<size_t>(anchorIndex)).m_tstamp);
         }
     }
     std::vector<int> attachableElementIndices;
@@ -3382,6 +3667,24 @@ bool JPWABCInput::BuildMinimalDoc()
         target.m_dirText = attachment.m_type;
         return target;
     };
+    auto isIgnoredTextControlPayload = [](const std::string &payload) {
+        size_t begin = 0;
+        while (begin < payload.size() && std::isspace(static_cast<unsigned char>(payload.at(begin)))) {
+            ++begin;
+        }
+        size_t end = payload.size();
+        while (end > begin && std::isspace(static_cast<unsigned char>(payload.at(end - 1)))) {
+            --end;
+        }
+        const std::string trimmed = payload.substr(begin, end - begin);
+        std::string normalized;
+        normalized.reserve(trimmed.size());
+        for (const unsigned char ch : trimmed) {
+            normalized.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        return normalized.rfind("{cpo:", 0) == 0 || normalized.rfind("{cp0:", 0) == 0
+            || normalized.rfind("{cnn:", 0) == 0 || normalized.rfind("{hpf:", 0) == 0;
+    };
 
     for (size_t attachmentIndex = 0; attachmentIndex < m_parsedDocument.m_attachments.size(); ++attachmentIndex) {
         const auto &attachment = m_parsedDocument.m_attachments.at(attachmentIndex);
@@ -3436,6 +3739,10 @@ bool JPWABCInput::BuildMinimalDoc()
         ownerMeasure = std::clamp(ownerMeasure, 1, maxMeasure);
 
         if (attachment.m_type == "Text" && attachment.m_values.size() >= 2) {
+            if (isIgnoredTextControlPayload(attachment.m_values.at(1))) {
+                LogWarning("JPWABC import: Text Attachments control payload is ignored at line %d", attachment.m_lineNo);
+                continue;
+            }
             int imsMode = 0;
             double imsWidth = 0.0;
             int imsRepeatCount = 0;
@@ -3520,7 +3827,30 @@ bool JPWABCInput::BuildMinimalDoc()
             Measure *owner = measures.at(static_cast<size_t>(ownerMeasure - 1));
             Layer *ownerLayer = vrv_cast<Layer *>(owner->FindDescendantByType(LAYER));
             if (ownerLayer) {
+                auto durationQuarterFromChild = [&](Object *child) -> double {
+                    if (!child) {
+                        return 0.0;
+                    }
+                    if (child->GetClassId() == NOTE) {
+                        if (Note *note = vrv_cast<Note *>(child)) {
+                            return static_cast<double>(note->GetDurPpq()) / static_cast<double>(kJpwabcPpq);
+                        }
+                    }
+                    else if (child->GetClassId() == REST) {
+                        if (Rest *rest = vrv_cast<Rest *>(child)) {
+                            return static_cast<double>(rest->GetDurPpq()) / static_cast<double>(kJpwabcPpq);
+                        }
+                    }
+                    else if (child->GetClassId() == CHORD) {
+                        if (Chord *chord = vrv_cast<Chord *>(child)) {
+                            return static_cast<double>(chord->GetDurPpq()) / static_cast<double>(kJpwabcPpq);
+                        }
+                    }
+                    return 0.0;
+                };
                 int elementOrdinal = 0;
+                double ordinalQuarterOffset = 0.0;
+                double ordinalResolvedTstamp = 0.0;
                 const auto &layerChildren = ownerLayer->GetChildren();
                 for (Object *child : layerChildren) {
                     if (!child) {
@@ -3530,15 +3860,19 @@ bool JPWABCInput::BuildMinimalDoc()
                         ++elementOrdinal;
                         if (elementOrdinal == attachment.m_note) {
                             resolvedAnchorNote = vrv_cast<Note *>(child);
+                            ordinalResolvedTstamp = quarterOffsetToTstamp(ordinalQuarterOffset);
                             break;
                         }
+                        ordinalQuarterOffset += std::max(0.0, durationQuarterFromChild(child));
                     }
                     else if (child->GetClassId() == REST) {
                         ++elementOrdinal;
                         if (elementOrdinal == attachment.m_note) {
                             resolvedAnchorRest = vrv_cast<Rest *>(child);
+                            ordinalResolvedTstamp = quarterOffsetToTstamp(ordinalQuarterOffset);
                             break;
                         }
+                        ordinalQuarterOffset += std::max(0.0, durationQuarterFromChild(child));
                     }
                     else if (child->GetClassId() == CHORD) {
                         ++elementOrdinal;
@@ -3547,8 +3881,10 @@ bool JPWABCInput::BuildMinimalDoc()
                             if (chordAnchor) {
                                 resolvedAnchorNote = chordAnchor;
                             }
+                            ordinalResolvedTstamp = quarterOffsetToTstamp(ordinalQuarterOffset);
                             break;
                         }
+                        ordinalQuarterOffset += std::max(0.0, durationQuarterFromChild(child));
                     }
                 }
                 if (resolvedAnchorNote && !resolvedAnchorNote->GetID().empty()) {
@@ -3557,9 +3893,14 @@ bool JPWABCInput::BuildMinimalDoc()
                 else if (resolvedAnchorRest && !resolvedAnchorRest->GetID().empty()) {
                     resolvedStartId = "#" + resolvedAnchorRest->GetID();
                 }
-                const double fallbackTstamp = resolveAnchorTstampFromPointer(resolvedAnchorNote, resolvedAnchorRest);
-                if (fallbackTstamp > 0.0) {
-                    resolvedTstamp = std::round(fallbackTstamp * 100.0) / 100.0;
+                if (ordinalResolvedTstamp > 0.0) {
+                    resolvedTstamp = std::round(ordinalResolvedTstamp * 100.0) / 100.0;
+                }
+                else {
+                    const double fallbackTstamp = resolveAnchorTstampFromPointer(resolvedAnchorNote, resolvedAnchorRest);
+                    if (fallbackTstamp > 0.0) {
+                        resolvedTstamp = std::round(fallbackTstamp * 100.0) / 100.0;
+                    }
                 }
             }
         }
@@ -3635,7 +3976,7 @@ bool JPWABCInput::BuildMinimalDoc()
                 if (resolvedAnchorNote) {
                     Artic *artic = new Artic();
                     if (token == "ZhongYin") {
-                        artic->SetArtic({ ARTICULATION_stacc });
+                        artic->SetArtic({ ARTICULATION_acc });
                     }
                     else if (token == "DunYin") {
                         artic->SetArtic({ ARTICULATION_stacciss });
@@ -4251,19 +4592,26 @@ bool JPWABCInput::BuildDocFromSemanticGraph()
                 int targetAlter = atom.m_accidental;
                 int keyAlter = 0;
                 #if VRV_HAS_JPW_PITCH_CONVERT
-                JPWFixedPitch convertedPitch;
-                if (ConvertSolmizationToFixedPitch(pitchKeyName, atom.m_scaleDegree, atom.m_accidental,
-                        atom.m_octaveShift * 12, JPWSolmizationMode::MovableDoMajor,
-                        JPWSpellingPreference::AutoByKey, convertedPitch, nullptr)) {
-                    usedConvertedPitch = true;
-                    resolvedPname = PitchNameFromChar(convertedPitch.m_pname);
-                    resolvedOct = convertedPitch.m_oct;
-                    targetAlter = convertedPitch.m_accidAlter;
-                    keyAlter = KeyAlterForPname(resolvedPname, pitchKeyFifths);
+                if (!atom.m_isCrossHeadNote) {
+                    JPWFixedPitch convertedPitch;
+                    if (ConvertSolmizationToFixedPitch(pitchKeyName, atom.m_scaleDegree, atom.m_accidental,
+                            atom.m_octaveShift * 12, JPWSolmizationMode::MovableDoMajor,
+                            JPWSpellingPreference::AutoByKey, convertedPitch, nullptr)) {
+                        usedConvertedPitch = true;
+                        resolvedPname = PitchNameFromChar(convertedPitch.m_pname);
+                        resolvedOct = convertedPitch.m_oct;
+                        targetAlter = convertedPitch.m_accidAlter;
+                        keyAlter = KeyAlterForPname(resolvedPname, pitchKeyFifths);
+                    }
                 }
                 #endif
                 note->SetPname(resolvedPname);
                 note->SetOct(resolvedOct);
+                if (atom.m_isCrossHeadNote) {
+                    data_HEADSHAPE headShape;
+                    headShape.SetHeadShapeList(HEADSHAPE_list_x);
+                    note->SetHeadShape(headShape);
+                }
                 int writtenAlter = 0;
                 bool shouldWriteAccid = false;
                 if (atom.m_hasExplicitAccidental) {

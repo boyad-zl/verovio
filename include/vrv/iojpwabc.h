@@ -170,6 +170,7 @@ private:
             int m_lineNo = 0;
             int m_column = 0;
             int m_measure = 1;
+            int m_staff = 1;
             int m_order = 0;
             double m_timeStart = 0.0;
             double m_timeDuration = 0.0;
@@ -185,6 +186,7 @@ private:
             int m_lineNo = 0;
             int m_column = 0;
             int m_measure = 1;
+            int m_staff = 1;
             int m_order = 0;
             double m_startBeat = 0.0;
             double m_durationBeat = 0.0;

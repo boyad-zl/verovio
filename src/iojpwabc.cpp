@@ -219,6 +219,53 @@ std::string TrimCopy(const std::string &value)
     return normalized.substr(begin, end - begin);
 }
 
+/**
+ * @brief Check whether text is fully wrapped by one balanced outer brace pair.
+ * @param value Trimmed text candidate.
+ * @return True when value begins with '{', ends with '}', and the first '{' matches the last '}'.
+ */
+bool IsFullyWrappedByOuterBraces(const std::string &value)
+{
+    if (value.size() < 2 || value.front() != '{' || value.back() != '}') {
+        return false;
+    }
+    int depth = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char ch = value.at(i);
+        if (ch == '{') {
+            ++depth;
+            continue;
+        }
+        if (ch != '}') {
+            continue;
+        }
+        --depth;
+        if (depth < 0) {
+            return false;
+        }
+        // Depth can return to zero only at the final closing brace,
+        // otherwise the string is not wrapped by one outer pair.
+        if (depth == 0 && i != (value.size() - 1)) {
+            return false;
+        }
+    }
+    return depth == 0;
+}
+
+/**
+ * @brief Strip optional repeated outer brace pairs from a Title-like text payload.
+ * @param value Raw text after '=' in a Title entry.
+ * @return Trimmed text; repeatedly removes one full outer "{}" layer when present.
+ */
+std::string StripOptionalOuterBraces(const std::string &value)
+{
+    std::string normalized = TrimCopy(value);
+    while (IsFullyWrappedByOuterBraces(normalized)) {
+        normalized = TrimCopy(normalized.substr(1, normalized.size() - 2));
+    }
+    return normalized;
+}
+
 // 简单逗号分割（不跳过嵌套括号），各项均经 Trim 处理。
 // 例："A , B,C" → {"A", "B", "C"}
 std::vector<std::string> SplitCsvValues(const std::string &valueList)
@@ -438,6 +485,19 @@ bool IsAttachmentsStrictMode()
     return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
 }
 
+// 读取环境变量 JPWABC_ATTACHMENTS_IGNORE_BRANCH，开启后 Branch 附件将仅告警并忽略。
+bool IsBranchAttachmentIgnoreMode()
+{
+    const char *value = std::getenv("JPWABC_ATTACHMENTS_IGNORE_BRANCH");
+    if (value == nullptr) {
+        return false;
+    }
+    std::string normalized(value);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+        [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
 //=========================================================================
 // §4  Unicode 编码工具：UTF-8 写入与 \xHHHH 解码
 //=========================================================================
@@ -538,6 +598,24 @@ bool ParseImsTextPayload(const std::string &token, int &mode, double &width, int
     width = parsedWidth;
     repeatCount = parsedRepeat;
     return true;
+}
+
+/**
+ * @brief Check whether Text attachment payload is a control token that should be ignored.
+ * @param payload The second CSV field in Text attachment.
+ * @return true if payload starts with "{cpo:", "{cp0:", "{cnn:" or "{hpf:"
+ * (case-insensitive, surrounding spaces ignored).
+ */
+bool IsIgnoredTextControlPayload(const std::string &payload)
+{
+    const std::string trimmed = TrimCopy(payload);
+    std::string normalized;
+    normalized.reserve(trimmed.size());
+    for (const unsigned char ch : trimmed) {
+        normalized.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return normalized.rfind("{cpo:", 0) == 0 || normalized.rfind("{cp0:", 0) == 0
+        || normalized.rfind("{cnn:", 0) == 0 || normalized.rfind("{hpf:", 0) == 0;
 }
 
 bool ValidateAttachmentsValues(const std::string &type, const std::vector<std::string> &values, int lineNo)
@@ -731,6 +809,33 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
 {
     units.clear();
     const std::u32string text = UTF8to32(line);
+    auto isWordsPunctuation = [](char32_t ch) {
+        switch (ch) {
+            case U'，':
+            case U'。':
+            case U'！':
+            case U'？':
+            case U'；':
+            case U'：':
+            case U'、':
+            case U',':
+            case U'.':
+            case U'!':
+            case U'?':
+            case U';':
+            case U':':
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto isAsciiWordCore = [](char32_t ch) {
+        if (ch > 0x7F) {
+            return false;
+        }
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        return std::isalnum(uc) || ch == U'\'';
+    };
     bool inQuotedBlock = false;
     char32_t quoteEnd = U'"';
     auto appendUnitsFromBracePayload = [&](const std::u32string &payload) {
@@ -747,15 +852,25 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
             return;
         }
         if (payload.find(U'_') != std::u32string::npos) {
+            std::u32string compactPayload;
+            int underscoreCount = 0;
             for (const char32_t cp : payload) {
                 if (cp == U'_') {
-                    units.push_back("/");
+                    ++underscoreCount;
                     continue;
                 }
                 if ((cp == U' ') || (cp == U'\t') || (cp == U'\r') || (cp == U'\n')) {
                     continue;
                 }
-                units.push_back(UTF32to8(std::u32string(1, cp)));
+                compactPayload.push_back(cp);
+            }
+            if (!compactPayload.empty()) {
+                units.push_back(UTF32to8(compactPayload));
+            }
+            else {
+                for (int i = 0; i < underscoreCount; ++i) {
+                    units.push_back("/");
+                }
             }
             return;
         }
@@ -780,7 +895,7 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
             units.push_back(UTF32to8(std::u32string(1, ch)));
             continue;
         }
-        if (ch == U'/' || ch == U',' || ch == U'，') {
+        if (ch == U'/') {
             units.push_back("/");
             continue;
         }
@@ -811,6 +926,38 @@ bool SplitWordsLyricUnits(const std::string &line, std::vector<std::string> &uni
                     i = closeIndex;
                     continue;
                 }
+            }
+        }
+        if (isAsciiWordCore(ch)) {
+            std::u32string token;
+            size_t cursor = i;
+            while (cursor < text.size() && isAsciiWordCore(text.at(cursor))) {
+                token.push_back(text.at(cursor));
+                ++cursor;
+                if (cursor < text.size() && text.at(cursor) == U'-' && (cursor + 1) < text.size()
+                    && isAsciiWordCore(text.at(cursor + 1))) {
+                    token.push_back(U'-');
+                    ++cursor;
+                    break;
+                }
+            }
+            if (cursor < text.size() && isWordsPunctuation(text.at(cursor))) {
+                token.push_back(text.at(cursor));
+                ++cursor;
+            }
+            units.push_back(UTF32to8(token));
+            i = cursor - 1;
+            continue;
+        }
+        if ((i + 1) < text.size()) {
+            const char32_t next = text.at(i + 1);
+            if (isWordsPunctuation(next)) {
+                std::u32string merged;
+                merged.push_back(ch);
+                merged.push_back(next);
+                units.push_back(UTF32to8(merged));
+                ++i;
+                continue;
             }
         }
         units.push_back(UTF32to8(std::u32string(1, ch)));
@@ -857,10 +1004,91 @@ bool ParseBalancedToken(
     return false;
 }
 
-// 判断 Voice token 文本是否包含音符音高（1–7）。
+// 前置声明：用于在词法前阶段判断 [] 是否为“应跳过的小语法岛”。
+bool ParseVoiceGraceMarker(const std::string &text, bool &isAfterGrace);
+bool ParseVoiceChordBracketToken(const std::string &text);
+
+/**
+ * @brief Replace double-quoted Voice text with spaces while preserving columns.
+ *
+ * The returned string keeps the same length as input so line/column mapping stays stable.
+ * Characters inside `"`...`"` (including quotes) are blanked and ignored by later scanners.
+ */
+std::string MaskVoiceQuotedText(const std::string &line)
+{
+    std::string masked = line;
+    bool inQuote = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char ch = line.at(i);
+        if (!inQuote) {
+            if (ch == '"') {
+                inQuote = true;
+                masked[i] = ' ';
+            }
+            continue;
+        }
+
+        masked[i] = ' ';
+        if (ch == '"' && (i == 0 || line.at(i - 1) != '\\')) {
+            inQuote = false;
+        }
+    }
+    return masked;
+}
+
+// 构建“同一行内需屏蔽小节线识别”的掩码。
+// 仅屏蔽 {} / [] / $() 语法岛，不屏蔽普通圆括号。
+// 原因：普通圆括号在 JPWABC Voice 中主要表示括号语义（slur/tie），
+// 其中出现的 '|' 仍应作为真实小节线参与切分。
+std::vector<bool> BuildSameLineParenMask(const std::string &line)
+{
+    std::vector<bool> mask(line.size(), false);
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char ch = line.at(i);
+        if (ch == '{') {
+            size_t end = i;
+            if (ParseBalancedToken(line, i, '{', '}', end)) {
+                for (size_t p = i; p < end; ++p) {
+                    mask[p] = true;
+                }
+                i = end - 1;
+                continue;
+            }
+        }
+        else if (ch == '[') {
+            size_t end = i;
+            if (ParseBalancedToken(line, i, '[', ']', end)) {
+                const std::string candidate = line.substr(i, end - i);
+                bool isAfterGrace = false;
+                const bool isChordBracket = ParseVoiceChordBracketToken(candidate);
+                const bool isGraceBracket = ParseVoiceGraceMarker(candidate, isAfterGrace);
+                if (isChordBracket || isGraceBracket) {
+                    for (size_t p = i; p < end; ++p) {
+                        mask[p] = true;
+                    }
+                    i = end - 1;
+                    continue;
+                }
+            }
+        }
+        else if (ch == '$' && (i + 1 < line.size()) && line.at(i + 1) == '(') {
+            size_t end = i + 1;
+            if (ParseBalancedToken(line, i + 1, '(', ')', end)) {
+                for (size_t p = i; p < end; ++p) {
+                    mask[p] = true;
+                }
+                i = end - 1;
+                continue;
+            }
+        }
+    }
+    return mask;
+}
+
+// 判断 Voice token 文本是否包含音符音高（1–7）或 X 形音头占位音（X/x）。
 bool IsVoiceNoteSymbol(const std::string &text)
 {
-    static const std::regex noteRegex(".*[1-7].*");
+    static const std::regex noteRegex(".*([1-7xX]).*");
     return std::regex_match(text, noteRegex);
 }
 
@@ -898,6 +1126,32 @@ bool TryConsumeVoiceBarlineToken(
     return false;
 }
 
+/**
+ * @brief Preprocess Voice line before lexical parsing.
+ *
+ * Steps:
+ * 1) Mask double-quoted text with spaces (keep columns stable).
+ * 2) If the first non-space fragment is a single "|" barline, mask it as well.
+ */
+std::string PreprocessVoiceRawLine(const std::string &line)
+{
+    std::string preprocessed = MaskVoiceQuotedText(line);
+    const size_t firstNonSpace = preprocessed.find_first_not_of(" \t\r\n");
+    if (firstNonSpace == std::string::npos) {
+        return preprocessed;
+    }
+    std::string kind;
+    std::string text;
+    size_t consumed = 0;
+    if (TryConsumeVoiceBarlineToken(preprocessed, firstNonSpace, kind, text, consumed) && consumed == 1
+        && text == "|") {
+        for (size_t i = firstNonSpace; i < std::min(preprocessed.size(), firstNonSpace + consumed); ++i) {
+            preprocessed[i] = ' ';
+        }
+    }
+    return preprocessed;
+}
+
 //=========================================================================
 // §6  Voice 指令解析：时值控制、速度、拍号、拍点、换行
 //=========================================================================
@@ -912,6 +1166,14 @@ bool ParseVoiceTimingControl(const std::string &text, double &duration)
         return false;
     }
     return ParseDoubleStrict(match.str(1), duration);
+}
+
+// 识别需忽略的时值控制块扩展写法，如 {C:x(...)}。
+bool ParseVoiceIgnoredTimingControl(const std::string &text)
+{
+    static const std::regex ignoredTimingRegex(
+        "^\\{C:\\s*(?:[xX]|[-+]?[0-9]*\\.?[0-9]+)\\s*\\([^}]*\\)(?:\\s*,\\s*[^}]+)?\\}$");
+    return std::regex_match(text, ignoredTimingRegex);
 }
 
 // 从 {X=N,...} 格式的表达式中解析速度（MM 值）和时值单位。
@@ -1169,8 +1431,7 @@ bool ParseVoiceBraceGraceMarker(const std::string &text, std::string &payload)
 
 bool ParseVoiceLineBreakDirective(const std::string &text)
 {
-    static const std::regex lineBreakDirectiveRegex(
-        "^\\$\\(\\s*[Tt]rue(?:\\s*,\\s*[+-]?\\d+(?:\\.\\d+)?\\s*,\\s*[+-]?\\d+(?:\\.\\d+)?)?\\s*\\)$");
+    static const std::regex lineBreakDirectiveRegex("^\\$\\(\\s*(?:[Tt]rue|[Ff]alse)(?:\\s*,\\s*[^)]*)?\\s*\\)$");
     return std::regex_match(text, lineBreakDirectiveRegex);
 }
 
@@ -1226,6 +1487,7 @@ bool ContainsUnsupportedFreeMeterInKeyAndMeters(const std::string &text)
 // 一个 token 可产出多个 atom（如和弦 [1 3 5]）。
 struct VoiceRenderableAtom {
     bool m_isRest = false;           // true = 休止符（0/z/Z）
+    bool m_isCrossHeadNote = false;  // true = X/x 伪音高音符（导出为 head.shape="x"）
     int m_scaleDegree = 1;           // 唱名音阶级（1–7）
     int m_octaveShift = 0;           // 八度偏移：' 为 +1，, 为 -1
     int m_accidental = 0;            // 临时变音：+1=升 0=自然 -1=降
@@ -1238,6 +1500,8 @@ struct VoiceRenderableAtom {
     bool m_parenStart = false;       // 本 atom 是括号（tie/slur）起点
     bool m_parenEnd = false;         // 本 atom 是括号（tie/slur）终点
 };
+
+std::vector<VoiceRenderableAtom> ParseVoiceRenderableAtoms(const std::string &text);
 
 // 将唱名音阶级（1–7，以 C 大调为基准）映射为 MEI pitch name。
 // 音阶级 1→C, 2→D, 3→E, 4→F, 5→G, 6→A, 7→B；超出范围则模 7 处理。
@@ -1388,6 +1652,52 @@ bool IsPlainRestLikeSymbolStripped(const std::string &stripped)
 bool IsPlainRestLikeSymbol(const std::string &text)
 {
     return IsPlainRestLikeSymbolStripped(RemoveBalancedControlBlocks(text));
+}
+
+// 计算 Words/锚点索引层的休止对齐单元数量。
+// 规则：纯连写休止（如 "00"）按 core 字符数量拆分；
+// 若带显式时值标记（_ . - /）则保持单单元。
+int CountRestAnchorUnits(const std::string &text)
+{
+    const std::string stripped = RemoveBalancedControlBlocks(text);
+    if (!IsPlainRestLikeSymbolStripped(stripped)) {
+        return 1;
+    }
+    if (stripped.find_first_of("_.-/") != std::string::npos) {
+        return 1;
+    }
+    int restCoreCount = 0;
+    for (char ch : stripped) {
+        if (ch == '0' || ch == 'z' || ch == 'Z') {
+            ++restCoreCount;
+        }
+    }
+    return std::max(1, restCoreCount);
+}
+
+/**
+ * @brief Count attachment-addressable elements from one Voice symbol token.
+ * @param symbolText Raw symbol text in Voice event.
+ * @return Number of elements addressable by `@m,n` in this symbol.
+ */
+int CountAttachmentAddressableElementsInSymbol(const std::string &symbolText)
+{
+    const std::vector<VoiceRenderableAtom> atoms = ParseVoiceRenderableAtoms(symbolText);
+    if (atoms.empty()) {
+        return 1;
+    }
+    std::unordered_set<int> chordGroups;
+    int count = 0;
+    for (const auto &atom : atoms) {
+        if (atom.m_chordGroupId > 0) {
+            if (chordGroups.insert(atom.m_chordGroupId).second) {
+                ++count;
+            }
+            continue;
+        }
+        ++count;
+    }
+    return std::max(1, count);
 }
 
 // 从已去除控制块的 token 中计算拍值（四分音符单位）。
@@ -1627,6 +1937,50 @@ std::vector<VoiceRenderableAtom> ParseVoiceRenderableAtoms(const std::string &te
                 }
             }
             atoms.push_back(atom);
+            continue;
+        }
+        if (ch == 'x' || ch == 'X') {
+            VoiceRenderableAtom atom;
+            atom.m_isRest = false;
+            atom.m_isCrossHeadNote = true;
+            atom.m_chordGroupId = inChordBracket ? currentChordGroupId : 0;
+            atom.m_scaleDegree = 1; // X 音头固定导出为 C4（不参与唱名换算）
+            if (pendingTupletStartGroupSize > 0) {
+                atom.m_tupletStartGroupSize = pendingTupletStartGroupSize;
+                activeTupletGroupSize = pendingTupletStartGroupSize;
+                pendingTupletStartGroupSize = 0;
+            }
+            if (pendingTupletEnd) {
+                atom.m_tupletEnd = true;
+                pendingTupletEnd = false;
+                activeTupletGroupSize = 0;
+            }
+            if (pendingParenStart) {
+                atom.m_parenStart = true;
+                pendingParenStart = false;
+            }
+            while ((i + 1) < text.size()) {
+                const char marker = text.at(i + 1);
+                if (marker == ')') {
+                    if (activeTupletGroupSize > 0) {
+                        atom.m_tupletEnd = true;
+                        activeTupletGroupSize = 0;
+                    }
+                    else {
+                        atom.m_parenEnd = true;
+                    }
+                    ++i;
+                }
+                else if (marker == '_' || marker == '.' || marker == '-' || marker == '/') {
+                    ++i;
+                }
+                else {
+                    break;
+                }
+            }
+            atoms.push_back(atom);
+            pendingAccidental = 0;
+            pendingAccidentalExplicit = false;
             continue;
         }
         if (ch == '0' || ch == 'z' || ch == 'Z') {
@@ -2378,6 +2732,10 @@ bool JPWABCInput::ParseTitleSection(ParsedDocument &parsedDocument)
         title.m_name = match.str(1);
         title.m_lineNo = lineNo;
         title.m_text = TrimCopy(match.str(2));
+        if (title.m_name == "Title") {
+            // 兼容 Title={...}，导出前统一去掉最外层花括号。
+            title.m_text = StripOptionalOuterBraces(title.m_text);
+        }
 
         if (parsedDocument.m_titles.contains(title.m_name)) {
             LogError("JPWABC import: duplicated Title element '%s' at line %d", title.m_name.c_str(), lineNo);
@@ -2452,7 +2810,8 @@ bool JPWABCInput::ParseWordsSection(ParsedDocument &parsedDocument)
     }
 
     const SectionBlock &wordsSection = sectionIter->second;
-    static const std::regex headerRegex("^W([0-9]+)(?:-([0-9]+))?(\\(([^)]*)\\))?@([0-9]+),([0-9]+):(.*)$");
+    static const std::regex headerRegex(
+        "^W([0-9]+)(?:-([0-9]+))?(\\(([^)]*)\\))?@([0-9]+),([0-9]+)(\\(([^)]*)\\))?:(.*)$");
 
     ParsedDocument::ParsedWordsBlock currentBlock;
     bool hasCurrentBlock = false;
@@ -2505,7 +2864,8 @@ bool JPWABCInput::ParseWordsSection(ParsedDocument &parsedDocument)
             }
 
             const std::string styleGroup = headerMatch.str(4);
-            if (!styleGroup.empty()) {
+            const bool hasLegacySuffixStyle = !headerMatch.str(7).empty();
+            if (!styleGroup.empty() && !hasLegacySuffixStyle) {
                 std::vector<std::string> styleValues = SplitCsvValues(styleGroup);
                 if (styleValues.size() == 1) {
                     bool showVerseIndex = false;
@@ -2542,7 +2902,8 @@ bool JPWABCInput::ParseWordsSection(ParsedDocument &parsedDocument)
 
             currentBlock = block;
             hasCurrentBlock = true;
-            const std::string inlineLyric = TrimCopy(headerMatch.str(7));
+            // 兼容旧格式：Wn@m,k(...):，该位置样式参数统一忽略，仅保留锚点与歌词正文。
+            const std::string inlineLyric = TrimCopy(headerMatch.str(9));
             if (!inlineLyric.empty()) {
                 std::vector<std::string> lyricUnits;
                 if (!SplitWordsLyricUnits(inlineLyric, lyricUnits)) {
@@ -2606,8 +2967,9 @@ bool JPWABCInput::ParseAttachmentsSection(ParsedDocument &parsedDocument)
     static const std::regex lineRegex(
         "^([A-Za-z_][A-Za-z0-9_]*)@([^()]+)\\(\\s*([-+]?[0-9]*\\.?[0-9]+)\\s*,\\s*([-+]?[0-9]*\\.?[0-9]+)\\s*\\)\\s*=\\s*(.*)$");
     static const std::regex anchorMeasureNoteRegex("^([0-9]+)\\s*,\\s*([0-9]+)$");
-    static const std::regex anchorBarlineRegex("^([0-9]+)\\s*R$");
+    static const std::regex anchorMeasureSuffixLettersRegex("^([0-9]+)\\s*([A-Za-z]+)$");
     static const std::regex anchorGlobalRegex("^@\\s*([0-9]+)$");
+    const bool ignoreBranchAttachments = IsBranchAttachmentIgnoreMode();
 
     for (size_t i = 0; i < attachmentsSection.m_rawLines.size(); ++i) {
         const std::string rawLine = TrimCopy(attachmentsSection.m_rawLines.at(i));
@@ -2642,12 +3004,10 @@ bool JPWABCInput::ParseAttachmentsSection(ParsedDocument &parsedDocument)
                 return false;
             }
         }
-        else if (std::regex_match(attachment.m_anchorToken, anchorMatch, anchorBarlineRegex)) {
-            attachment.m_barlineMeasure = std::stoi(anchorMatch.str(1));
-            if (attachment.m_barlineMeasure <= 0) {
-                LogError("JPWABC import: Attachments barline anchor must be positive at line %d", lineNo);
-                return false;
-            }
+        else if (std::regex_match(attachment.m_anchorToken, anchorMatch, anchorMeasureSuffixLettersRegex)) {
+            LogWarning("JPWABC import: Attachments anchor with suffix letters is ignored at line %d: %s", lineNo,
+                attachment.m_anchorToken.c_str());
+            continue;
         }
         else if (std::regex_match(attachment.m_anchorToken, anchorMatch, anchorGlobalRegex)) {
             attachment.m_globalIndex = std::stoi(anchorMatch.str(1));
@@ -2676,9 +3036,30 @@ bool JPWABCInput::ParseAttachmentsSection(ParsedDocument &parsedDocument)
             LogError("JPWABC import: invalid Attachments value list at line %d", lineNo);
             return false;
         }
+        if (attachment.m_type == "Text" && attachment.m_values.size() >= 2
+            && IsIgnoredTextControlPayload(attachment.m_values.at(1))) {
+            LogWarning("JPWABC import: Text Attachments control payload is ignored at line %d", lineNo);
+            continue;
+        }
         if (attachment.m_type == "Branch") {
+            if (ignoreBranchAttachments) {
+                LogWarning("JPWABC import: Branch Attachments is ignored at line %d", lineNo);
+                continue;
+            }
             LogError("JPWABC import: Branch Attachments is not supported yet at line %d", lineNo);
             return false;
+        }
+        if (attachment.m_type == "Brace") {
+            LogError("检测到曲谱中可能是多声部曲子，暂时不支持");
+            return false;
+        }
+        if (attachment.m_type == "FangZi") {
+            LogWarning("JPWABC import: FangZi Attachments is ignored at line %d", lineNo);
+            continue;
+        }
+        if (attachment.m_type == "Arc") {
+            LogWarning("JPWABC import: Arc Attachments is ignored at line %d", lineNo);
+            continue;
         }
         if (!ValidateAttachmentsValues(attachment.m_type, attachment.m_values, lineNo)) {
             LogError("JPWABC import: invalid %s Attachments payload at line %d", attachment.m_type.c_str(), lineNo);
@@ -2792,11 +3173,12 @@ bool JPWABCInput::ParseVoiceSection(ParsedDocument &parsedDocument)
     }
 
     for (size_t lineIndex = 0; lineIndex < voiceSection.m_rawLines.size(); ++lineIndex) {
-        const std::string &rawLine = voiceSection.m_rawLines.at(lineIndex);
+        const std::string rawLine = PreprocessVoiceRawLine(voiceSection.m_rawLines.at(lineIndex));
         const std::string trimmed = TrimCopy(rawLine);
         if (trimmed.empty()) {
             continue;
         }
+        const std::vector<bool> parenMask = BuildSameLineParenMask(rawLine);
 
         ParsedDocument::ParsedVoiceLine parsedLine;
         parsedLine.m_lineNo = voiceSection.m_startLine + static_cast<int>(lineIndex) + 1;
@@ -2882,7 +3264,8 @@ bool JPWABCInput::ParseVoiceSection(ParsedDocument &parsedDocument)
                 size_t consumed = 0;
                 std::string barlineKind;
                 std::string barlineText;
-                if (TryConsumeVoiceBarlineToken(rawLine, pos, barlineKind, barlineText, consumed)) {
+                if ((pos >= parenMask.size() || !parenMask[pos])
+                    && TryConsumeVoiceBarlineToken(rawLine, pos, barlineKind, barlineText, consumed)) {
                     token.m_kind = barlineKind;
                     token.m_text = barlineText;
                     pos += consumed;
@@ -2977,7 +3360,7 @@ bool JPWABCInput::BuildVoiceChunkIndex(ParsedDocument &parsedDocument)
         if (rawIndex < 0 || rawIndex >= static_cast<int>(voiceSection.m_rawLines.size())) {
             continue;
         }
-        const std::string &rawLine = voiceSection.m_rawLines.at(static_cast<size_t>(rawIndex));
+        const std::string rawLine = PreprocessVoiceRawLine(voiceSection.m_rawLines.at(static_cast<size_t>(rawIndex)));
         line.m_chunks.clear();
 
         int braceDepth = 0;
@@ -3350,19 +3733,22 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                 else if (token.m_text.rfind("{C:", 0) == 0) {
                     event.m_kind = VEK::TimingControl;
                     double duration = 0.0;
-                    if (!ParseVoiceTimingControl(token.m_text, duration)) {
+                    if (ParseVoiceIgnoredTimingControl(token.m_text)) {
+                        // 兼容旧数据中的 {C:x(...)}，按“时值控制占位”直接忽略。
+                    }
+                    else if (!ParseVoiceTimingControl(token.m_text, duration)) {
                         LogDiagnosticError(parsedDocument, "JPWABC_E3401",
                             "Invalid Voice timing control token: " + token.m_text, token.m_lineNo, token.m_column);
                         return false;
                     }
-                    if (duration < 0.0) {
+                    else if (duration < 0.0) {
                         std::ostringstream message;
                         message << "Negative Voice timing duration: " << duration;
                         LogDiagnosticError(
                             parsedDocument, "JPWABC_E3402", message.str(), token.m_lineNo, token.m_column);
                         return false;
                     }
-                    if (!tupletNoteRemainingStack.empty()) {
+                    else if (!tupletNoteRemainingStack.empty()) {
                         LogDiagnosticWarning(parsedDocument, "JPWABC_W3403",
                             "Timing control ignored in tuplet scope", token.m_lineNo, token.m_column);
                     }
@@ -3413,6 +3799,7 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                     std::smatch endingLabelMatch;
                     static const std::regex endingLabelRegex(
                         "^\\[?([0-9][0-9\\.,]*)\\+A(?:[+-]?\\d+(?:\\.\\d+)?)\\s*(.*)$");
+                    static const std::regex pendingEndingLabelRegex("^([0-9][0-9\\.,]*)\\s*(.*)$");
                     if (std::regex_match(symbolText, endingLabelMatch, endingLabelRegex)) {
                         const bool hasLeadingBracket = !symbolText.empty() && symbolText.front() == '[';
                         if (hasLeadingBracket) {
@@ -3448,6 +3835,17 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                             continue;
                         }
                         symbolText = trailingPayload.substr(symbolStart);
+                    }
+                    else if (endingLabelPending && std::regex_match(symbolText, endingLabelMatch, pendingEndingLabelRegex)) {
+                        event.m_kind = VEK::EndingLabel;
+                        event.m_text = endingLabelMatch.str(1);
+                        endingLabelPending = false;
+                        parsedDocument.m_voiceEvents.push_back(event);
+                        std::string trailingPayload = TrimCopy(endingLabelMatch.str(2));
+                        if (trailingPayload.empty()) {
+                            continue;
+                        }
+                        symbolText = trailingPayload;
                     }
                     if (endingLabelPending) {
                         endingLabelPending = false;
@@ -3661,9 +4059,30 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                 return ei.m_order < ej.m_order;
             });
         }
-        int currentMeasureRemap = 1;
-        for (size_t lineIndex = 0; lineIndex < parsedDocument.m_voiceLines.size(); ++lineIndex) {
-            const int lineNo = parsedDocument.m_voiceLines[lineIndex].m_lineNo;
+
+        auto isStaffAnchorDirectiveToken = [](const std::string &text) {
+            static const std::regex staffAnchorDirectiveRegex("^\\$\\(\\s*(?:[Tt]rue|[Ff]alse)\\s*,\\s*[^)]*\\)$");
+            return std::regex_match(text, staffAnchorDirectiveRegex);
+        };
+
+        std::unordered_map<int, bool> directiveOnlyLine;
+        bool hasDirectiveAnchorLine = false;
+        for (const auto &line : parsedDocument.m_voiceLines) {
+            bool onlyDirective = !line.m_tokens.empty();
+            for (const auto &token : line.m_tokens) {
+                if (token.m_kind != "directive" || !isStaffAnchorDirectiveToken(token.m_text)) {
+                    onlyDirective = false;
+                    break;
+                }
+            }
+            directiveOnlyLine[line.m_lineNo] = onlyDirective;
+            hasDirectiveAnchorLine = hasDirectiveAnchorLine || onlyDirective;
+        }
+
+        std::unordered_map<int, std::vector<int>> advanceColumnsByLine;
+        std::unordered_map<int, int> advanceCountByLine;
+        for (const auto &line : parsedDocument.m_voiceLines) {
+            const int lineNo = line.m_lineNo;
             const auto &boundaries = lineBoundaries[lineNo];
             const auto &eventIdxs = lineEventIdxs[lineNo];
             auto hasRenderableBetween = [&](int leftExclusiveCol, int rightCol) {
@@ -3733,6 +4152,77 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                 dedupAdvanceColumns.push_back(col);
             }
             advanceColumns.swap(dedupAdvanceColumns);
+            advanceCountByLine[lineNo] = static_cast<int>(advanceColumns.size());
+            advanceColumnsByLine[lineNo] = advanceColumns;
+        }
+
+        std::unordered_map<int, int> systemByLine;
+        std::unordered_map<int, int> staffByLine;
+        std::unordered_map<int, int> measureBaseByLine;
+        if (hasDirectiveAnchorLine) {
+            int systemIndex = 0;
+            int staffOrdinal = 0;
+            bool pendingNewSystem = true;
+            for (const auto &line : parsedDocument.m_voiceLines) {
+                const int lineNo = line.m_lineNo;
+                if (directiveOnlyLine[lineNo]) {
+                    pendingNewSystem = true;
+                    continue;
+                }
+                if (pendingNewSystem) {
+                    ++systemIndex;
+                    staffOrdinal = 0;
+                    pendingNewSystem = false;
+                }
+                ++staffOrdinal;
+                systemByLine[lineNo] = systemIndex;
+                staffByLine[lineNo] = staffOrdinal;
+            }
+
+            std::unordered_map<int, int> maxAdvanceBySystem;
+            for (const auto &line : parsedDocument.m_voiceLines) {
+                const int lineNo = line.m_lineNo;
+                if (directiveOnlyLine[lineNo]) {
+                    continue;
+                }
+                const int systemIndex = systemByLine[lineNo];
+                const int lineAdvanceCount = advanceCountByLine[lineNo];
+                maxAdvanceBySystem[systemIndex] = std::max(maxAdvanceBySystem[systemIndex], lineAdvanceCount);
+            }
+            std::unordered_map<int, int> measureBaseBySystem;
+            int currentMeasureBase = 1;
+            for (int systemIndex = 1; systemIndex <= static_cast<int>(maxAdvanceBySystem.size()); ++systemIndex) {
+                measureBaseBySystem[systemIndex] = currentMeasureBase;
+                currentMeasureBase += maxAdvanceBySystem[systemIndex];
+            }
+            for (const auto &line : parsedDocument.m_voiceLines) {
+                const int lineNo = line.m_lineNo;
+                if (directiveOnlyLine[lineNo]) {
+                    continue;
+                }
+                measureBaseByLine[lineNo] = measureBaseBySystem[systemByLine[lineNo]];
+            }
+        }
+        else {
+            int currentMeasureBase = 1;
+            for (const auto &line : parsedDocument.m_voiceLines) {
+                const int lineNo = line.m_lineNo;
+                if (directiveOnlyLine[lineNo]) {
+                    continue;
+                }
+                systemByLine[lineNo] = lineNo;
+                staffByLine[lineNo] = 1;
+                measureBaseByLine[lineNo] = currentMeasureBase;
+                currentMeasureBase += advanceCountByLine[lineNo];
+            }
+        }
+
+        for (const auto &line : parsedDocument.m_voiceLines) {
+            const int lineNo = line.m_lineNo;
+            const auto &eventIdxs = lineEventIdxs[lineNo];
+            const auto &advanceColumns = advanceColumnsByLine[lineNo];
+            const int measureBase = measureBaseByLine.contains(lineNo) ? measureBaseByLine[lineNo] : 1;
+            const int staffNo = staffByLine.contains(lineNo) ? staffByLine[lineNo] : 0;
             for (size_t k = 0; k < eventIdxs.size(); ++k) {
                 const size_t evIdx = eventIdxs[k];
                 auto &ev = parsedDocument.m_voiceEvents[evIdx];
@@ -3745,9 +4235,9 @@ bool JPWABCInput::ParseVoiceEvents(ParsedDocument &parsedDocument)
                 if (evIsAdvanceBoundary) {
                     if (cnt > 0) --cnt;
                 }
-                ev.m_measure = currentMeasureRemap + cnt;
+                ev.m_measure = measureBase + cnt;
+                ev.m_staff = staffNo;
             }
-            currentMeasureRemap += static_cast<int>(advanceColumns.size());
         }
     }
 
@@ -3908,78 +4398,92 @@ bool JPWABCInput::BuildVoiceElementIndex(ParsedDocument &parsedDocument)
         if (!shouldIndex) {
             continue;
         }
-        ParsedDocument::IndexedElement indexed;
-        indexed.m_elementIndex = ++elementIndex;
-        indexed.m_kind = event.m_kind;
-        indexed.m_lineNo = event.m_lineNo;
-        indexed.m_column = event.m_column;
-        indexed.m_measure = event.m_measure;
-        indexed.m_order = event.m_order;
-        indexed.m_attachable = attachable;
+        int addressableUnits = 1;
         if (attachable) {
-            ++attachableIndexedCount;
-        }
-
-        if (eventToken) {
-            indexed.m_tokenIndex = eventToken->m_tokenIndex;
-            indexed.m_chunkIndex = eventToken->m_chunkIndex;
-        }
-        parsedDocument.m_indexedElements.push_back(indexed);
-        if (verboseChunkLog) {
-            std::string textForLog = event.m_text;
-            if (attachable && i > 0) {
-                const auto &prevEvent = parsedDocument.m_voiceEvents.at(i - 1);
-                if ((prevEvent.m_kind == VEK::GracePrefix || prevEvent.m_kind == VEK::Control)
-                    && prevEvent.m_lineNo == event.m_lineNo) {
-                    const auto *prevToken = resolveMatchedToken(prevEvent);
-                    if (prevToken && eventToken && sameChunk(prevEvent, event)) {
-                        textForLog = prevToken->m_text + event.m_text;
-                    }
-                }
+            // `@m,n` binds by per-measure addressable element index, not raw event count.
+            addressableUnits = CountAttachmentAddressableElementsInSymbol(event.m_text);
+            if (event.m_kind == VEK::RestSymbol) {
+                addressableUnits = std::max(addressableUnits, CountRestAnchorUnits(event.m_text));
             }
+        }
+        for (int anchorUnit = 0; anchorUnit < addressableUnits; ++anchorUnit) {
+            ParsedDocument::IndexedElement indexed;
+            indexed.m_elementIndex = ++elementIndex;
+            indexed.m_kind = event.m_kind;
+            indexed.m_lineNo = event.m_lineNo;
+            indexed.m_column = event.m_column + anchorUnit;
+            indexed.m_measure = event.m_measure;
+            indexed.m_order = event.m_order;
+            indexed.m_atomIndex = (attachable && addressableUnits > 1) ? (anchorUnit + 1) : -1;
+            indexed.m_attachable = attachable;
             if (attachable) {
-                const auto *prevEvent = findPrevNonTiming(i);
-                if (!textForLog.empty() && textForLog.front() == ')' && prevEvent
-                    && (prevEvent->m_kind == VEK::NoteSymbol || prevEvent->m_kind == VEK::RestSymbol)
-                    && sameChunk(*prevEvent, event)) {
-                    textForLog.erase(textForLog.begin());
-                }
-                for (size_t j = i + 1; j < parsedDocument.m_voiceEvents.size(); ++j) {
-                    const auto &candidate = parsedDocument.m_voiceEvents.at(j);
-                    if (candidate.m_kind == VEK::TimingControl) {
-                        continue;
-                    }
-                    if (candidate.m_kind == VEK::OtherSymbol && candidate.m_text == ")" && sameChunk(event, candidate)) {
-                        textForLog += ")";
-                        break;
-                    }
-                    const bool candidateAttachable
-                        = (candidate.m_kind == VEK::NoteSymbol || candidate.m_kind == VEK::RestSymbol);
-                    if (candidateAttachable && sameChunk(event, candidate)) {
-                        break;
-                    }
-                }
-                const auto *nextEvent = findNextNonTiming(i);
-                if (nextEvent && nextEvent->m_kind == VEK::OtherSymbol && nextEvent->m_text == ")"
-                    && sameChunk(event, *nextEvent)) {
-                    if (textForLog.empty() || textForLog.back() != ')') {
-                        textForLog += ")";
-                    }
-                }
-                if (nextEvent && (nextEvent->m_kind == VEK::NoteSymbol || nextEvent->m_kind == VEK::RestSymbol)
-                    && !nextEvent->m_text.empty() && nextEvent->m_text.front() == ')' && sameChunk(event, *nextEvent)) {
-                    if (textForLog.empty() || textForLog.back() != ')') {
-                        textForLog += ")";
-                    }
-                }
+                ++attachableIndexedCount;
             }
-            textForLog = RemoveVoiceTimingControlBlocks(textForLog);
-            std::ostringstream msg;
-            msg << "Voice element slice#" << indexed.m_order << " index#" << indexed.m_elementIndex
-                << " attachable=" << (indexed.m_attachable ? "true" : "false") << " kind=" << VoiceEventKindToString(indexed.m_kind)
-                << " line=" << indexed.m_lineNo << " col=" << indexed.m_column << " chunk=" << indexed.m_chunkIndex
-                << " token=" << indexed.m_tokenIndex << " measure=" << indexed.m_measure << " text=" << textForLog;
-            LogDiagnosticInfo(parsedDocument, "JPWABC_I3422", msg.str(), indexed.m_lineNo, indexed.m_column);
+
+            if (eventToken) {
+                indexed.m_tokenIndex = eventToken->m_tokenIndex;
+                indexed.m_chunkIndex = eventToken->m_chunkIndex;
+            }
+            parsedDocument.m_indexedElements.push_back(indexed);
+            if (verboseChunkLog) {
+                std::string textForLog = event.m_text;
+                if (event.m_kind == VEK::RestSymbol && addressableUnits > 1) {
+                    textForLog = "0_";
+                }
+                if (attachable && i > 0) {
+                    const auto &prevEvent = parsedDocument.m_voiceEvents.at(i - 1);
+                    if ((prevEvent.m_kind == VEK::GracePrefix || prevEvent.m_kind == VEK::Control)
+                        && prevEvent.m_lineNo == event.m_lineNo) {
+                        const auto *prevToken = resolveMatchedToken(prevEvent);
+                        if (prevToken && eventToken && sameChunk(prevEvent, event)) {
+                            textForLog = prevToken->m_text + event.m_text;
+                        }
+                    }
+                }
+                if (attachable) {
+                    const auto *prevEvent = findPrevNonTiming(i);
+                    if (!textForLog.empty() && textForLog.front() == ')' && prevEvent
+                        && (prevEvent->m_kind == VEK::NoteSymbol || prevEvent->m_kind == VEK::RestSymbol)
+                        && sameChunk(*prevEvent, event)) {
+                        textForLog.erase(textForLog.begin());
+                    }
+                    for (size_t j = i + 1; j < parsedDocument.m_voiceEvents.size(); ++j) {
+                        const auto &candidate = parsedDocument.m_voiceEvents.at(j);
+                        if (candidate.m_kind == VEK::TimingControl) {
+                            continue;
+                        }
+                        if (candidate.m_kind == VEK::OtherSymbol && candidate.m_text == ")" && sameChunk(event, candidate)) {
+                            textForLog += ")";
+                            break;
+                        }
+                        const bool candidateAttachable
+                            = (candidate.m_kind == VEK::NoteSymbol || candidate.m_kind == VEK::RestSymbol);
+                        if (candidateAttachable && sameChunk(event, candidate)) {
+                            break;
+                        }
+                    }
+                    const auto *nextEvent = findNextNonTiming(i);
+                    if (nextEvent && nextEvent->m_kind == VEK::OtherSymbol && nextEvent->m_text == ")"
+                        && sameChunk(event, *nextEvent)) {
+                        if (textForLog.empty() || textForLog.back() != ')') {
+                            textForLog += ")";
+                        }
+                    }
+                    if (nextEvent && (nextEvent->m_kind == VEK::NoteSymbol || nextEvent->m_kind == VEK::RestSymbol)
+                        && !nextEvent->m_text.empty() && nextEvent->m_text.front() == ')' && sameChunk(event, *nextEvent)) {
+                        if (textForLog.empty() || textForLog.back() != ')') {
+                            textForLog += ")";
+                        }
+                    }
+                }
+                textForLog = RemoveVoiceTimingControlBlocks(textForLog);
+                std::ostringstream msg;
+                msg << "Voice element slice#" << indexed.m_order << " index#" << indexed.m_elementIndex
+                    << " attachable=" << (indexed.m_attachable ? "true" : "false") << " kind=" << VoiceEventKindToString(indexed.m_kind)
+                    << " line=" << indexed.m_lineNo << " col=" << indexed.m_column << " chunk=" << indexed.m_chunkIndex
+                    << " token=" << indexed.m_tokenIndex << " measure=" << indexed.m_measure << " text=" << textForLog;
+                LogDiagnosticInfo(parsedDocument, "JPWABC_I3422", msg.str(), indexed.m_lineNo, indexed.m_column);
+            }
         }
     }
 
@@ -4177,6 +4681,7 @@ bool JPWABCInput::ResolveDurations(ParsedDocument &parsedDocument)
         out.m_lineNo = ev.m_lineNo;
         out.m_column = ev.m_column;
         out.m_measure = ev.m_measure;
+        out.m_staff = ev.m_staff;
         out.m_order = ev.m_order;
         out.m_startBeat = ev.m_timeStart;
         out.m_durationBeat = ev.m_timeDuration;
@@ -4198,7 +4703,7 @@ bool JPWABCInput::ResolveDurations(ParsedDocument &parsedDocument)
 }
 
 /**
- * BarlineScanner：在跳过 {} / [] / $() 语法岛的情况下对 Voice 原始行进行最长匹配扫描。
+ * BarlineScanner：在跳过 {} / $() 及“和弦/倚音 [] 小语法岛”情况下做最长匹配扫描。
  */
 bool JPWABCInput::ScanBarlineBoundaries(ParsedDocument &parsedDocument)
 {
@@ -4222,8 +4727,12 @@ bool JPWABCInput::ScanBarlineBoundaries(ParsedDocument &parsedDocument)
         else if (ch == '[') {
             size_t end = i;
             if (ParseBalancedToken(line, i, '[', ']', end)) {
-                i = end - 1;
-                return true;
+                const std::string candidate = line.substr(i, end - i);
+                bool isAfterGrace = false;
+                if (ParseVoiceChordBracketToken(candidate) || ParseVoiceGraceMarker(candidate, isAfterGrace)) {
+                    i = end - 1;
+                    return true;
+                }
             }
         }
         else if (ch == '$' && (i + 1 < line.size()) && line.at(i + 1) == '(') {
@@ -4238,7 +4747,8 @@ bool JPWABCInput::ScanBarlineBoundaries(ParsedDocument &parsedDocument)
 
     int boundaryCount = 0;
     for (size_t idx = 0; idx < voice.m_rawLines.size(); ++idx) {
-        const std::string &rawLine = voice.m_rawLines.at(idx);
+        const std::string rawLine = PreprocessVoiceRawLine(voice.m_rawLines.at(idx));
+        const std::vector<bool> parenMask = BuildSameLineParenMask(rawLine);
         const int lineNo = voice.m_startLine + static_cast<int>(idx) + 1;
         for (size_t i = 0; i < rawLine.size(); ++i) {
             const char ch = rawLine.at(i);
@@ -4246,6 +4756,9 @@ bool JPWABCInput::ScanBarlineBoundaries(ParsedDocument &parsedDocument)
                 if (skipIsland(rawLine, i)) {
                     continue;
                 }
+            }
+            if (i < parenMask.size() && parenMask[i]) {
+                continue;
             }
             if (ch == '|'
                 || (ch == ':' && i + 1 < rawLine.size()
@@ -4655,37 +5168,13 @@ bool JPWABCInput::ValidateCrossSectionSemantics(ParsedDocument &parsedDocument)
     int maxMeasure = 1;
     int totalVoiceSymbolCount = 0;
     int totalElementIndexedCount = 0;
-    /**
-     * @brief Count attachment-addressable elements from one voice symbol token.
-     * @param symbolText Raw symbol text in Voice event.
-     * @return Number of elements addressable by `@m,n` in this symbol.
-     */
-    auto countAttachmentAddressableElementsInSymbol = [](const std::string &symbolText) -> int {
-        const std::vector<VoiceRenderableAtom> atoms = ParseVoiceRenderableAtoms(symbolText);
-        if (atoms.empty()) {
-            return 1;
-        }
-        std::unordered_set<int> chordGroups;
-        int count = 0;
-        for (const auto &atom : atoms) {
-            if (atom.m_chordGroupId > 0) {
-                if (chordGroups.insert(atom.m_chordGroupId).second) {
-                    ++count;
-                }
-                continue;
-            }
-            ++count;
-        }
-        return std::max(1, count);
-    };
-
     for (const auto &event : parsedDocument.m_voiceEvents) {
         maxMeasure = std::max(maxMeasure, event.m_measure);
         if (event.m_kind == VEK::NoteSymbol || event.m_kind == VEK::RestSymbol) {
             ++noteCountByMeasure[event.m_measure];
             ++totalVoiceSymbolCount;
             attachmentAddressableCountByMeasure[event.m_measure]
-                += countAttachmentAddressableElementsInSymbol(event.m_text);
+                += CountAttachmentAddressableElementsInSymbol(event.m_text);
         }
     }
     for (const auto &indexed : parsedDocument.m_indexedElements) {
